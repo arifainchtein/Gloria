@@ -198,21 +198,13 @@
                 <h1 id="langley-solar-value" style="font-size:80px;">0</h1>
                 <h5 class="card-footer"><span>Volts</span><br><span id="langley-solar-detail" style="font-size:14px;"></span></h5>
             </div>
-            <div id="langley-temperature" class="card display-module col-sm-12 col-md-3 col-lg-3 d-none" style="margin-bottom:20px;">
-                <div class="d-inline-flex card-header"><h4 style="margin:auto;">Temperature</h4></div>
-                <h1 id="langley-temperature-value" style="font-size:80px;">0</h1>
-                <h5 class="card-footer">&deg;C</h5>
-            </div>
             <div id="langley-mode" class="card display-module col-sm-12 col-md-3 col-lg-3 d-none" style="margin-bottom:20px;">
                 <div class="d-inline-flex card-header"><h4 style="margin:auto;">Operating Mode</h4></div>
                 <h1 id="langley-mode-value" style="font-size:50px;padding-top:15px;padding-bottom:15px;">-</h1>
                 <h5 class="card-footer"><span id="langley-mode-detail" style="font-size:14px;"></span></h5>
             </div>
-            <div id="langley-lora" class="card display-module col-sm-12 col-md-3 col-lg-3 d-none" style="margin-bottom:20px;">
-                <div class="d-inline-flex card-header"><h4 style="margin:auto;">LoRa Signal</h4></div>
-                <h1 id="langley-lora-value" style="font-size:80px;">0</h1>
-                <h5 class="card-footer"><span>dBm</span><br><span id="langley-lora-detail" style="font-size:14px;"></span></h5>
-            </div>
+            <!-- one card per RS485 soil probe (moisture + soil temperature), filled by showSoilCards() -->
+            <div id="gloria-soil-cards" style="display:contents;"></div>
         </div>
         <div class="modal fade" role="dialog" tabindex="-1" id="manual-time-modal">
             <div class="modal-dialog" role="document">

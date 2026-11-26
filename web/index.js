@@ -391,21 +391,10 @@ function showSolar() {
     show('langley-solar');
 }
 
-function showTemperature() {
-    $('#langley-temperature-value').html(fixed(currentData.temperature, 1));
-    show('langley-temperature');
-}
-
 function showMode() {
     $('#langley-mode-value').html(OPERATING_MODES[currentData.operatingStatus] || '-');
     $('#langley-mode-detail').html('overnight use: ' + fixed(currentData.overnightMah, 0) + ' mAh');
     show('langley-mode');
-}
-
-function showLora() {
-    $('#langley-lora-value').html(fixed(currentData.rssi, 0));
-    $('#langley-lora-detail').html('SNR ' + fixed(currentData.snr, 1) + ' dB');
-    show('langley-lora');
 }
 
 function refreshScreen() {
@@ -435,9 +424,7 @@ function refreshScreen() {
     showPumpCard();
     showBattery();
     showSolar();
-    showTemperature();
     showMode();
-    if (currentData.lora) showLora();
 }
 
 // ---- Power panel (the bolt under the cog) - same layout as Daffodil's, with the Valentino Build 3
@@ -708,7 +695,7 @@ var LED_INFO = [
     ['WiFi', {green: 'access point', blue: 'internet', orange: 'no internet', off: 'off'}],
     ['LoRa', {green: 'active', blue: 'relay mode', red: 'failed', white: 'sending'}],
     ['Annabelle', {green: 'heard', red: 'not heard'}],
-    ['RTC cell', {green: 'good', orange: 'low', red: 'replace'}],
+    ['RTC Bat', {green: 'good', orange: 'low', red: 'replace'}],
     ['Flow', {blue: 'flowing', off: 'no flow'}],
     ['RS485', {green: 'all ok', red: 'one missing', off: 'none'}],
     ['Switch', {green: 'on', yellow: 'OFF', off: 'not read'}],
@@ -976,7 +963,33 @@ function loadSensors(then) {
     });
 }
 
+// Main screen: one card per RS485 soil probe - moisture big, soil temperature below (Ari, 2026-11-27). The buried
+// rain-only reference first, then the soil test probe, then any other probe that reads moisture.
+var SOIL_ROLE_ORDER = {soilref: 0, soiltest: 1, other: 2, rain: 3};
+var SOIL_ROLE_TITLE = {soilref: 'Soil Reference', soiltest: 'Soil Test', other: 'Soil', rain: 'Soil'};
+
+function showSoilCards() {
+    var list = (sensorsData && sensorsData.devices || []).filter(function(d) {
+        return (d.values || []).some(function(v) { return v.id === 'moist'; });
+    }).sort(function(a, b) { return (SOIL_ROLE_ORDER[a.role] || 9) - (SOIL_ROLE_ORDER[b.role] || 9) || a.addr - b.addr; });
+    // rebuilt every refresh, also while a panel is open (showSensorsCard): stay hidden then, like the other main cards
+    var mainShowing = !$('#wifi-info').hasClass('d-none');
+    var html = list.map(function(d) {
+        function val(id) { var v = (d.values || []).find(function(x) { return x.id === id; }); return v && v.v !== null && v.v !== undefined ? v.v : null; }
+        var moist = val('moist'), temp = val('temp');
+        var down = d.status === 'missing';
+        return '<div class="card display-module col-sm-12 col-md-3 col-lg-3 ' + (mainShowing ? 'd-block' : 'd-none') + '" style="margin-bottom:20px;">' +
+            '<div class="d-inline-flex card-header"><h4 style="margin:auto;">' + (SOIL_ROLE_TITLE[d.role] || 'Soil') + ' Moisture</h4></div>' +
+            '<h1 style="font-size:80px;' + (down ? 'color:#c62828;' : '') + '">' + (moist === null ? '-' : fixed(moist, 1)) + '</h1>' +
+            '<h5 class="card-footer"><span>%</span><br><span style="font-size:14px;">' +
+            (down ? 'not answering' : 'Soil temperature ' + (temp === null ? '-' : fixed(temp, 1) + ' &deg;C')) +
+            ' &middot; #' + d.addr + '</span></h5></div>';
+    }).join('');
+    $('#gloria-soil-cards').html(html);
+}
+
 function showSensorsIcon() {
+    showSoilCards();
     var list = sensorsData && sensorsData.devices || [];
     var missing = list.some(function(d) { return d.status === 'missing'; });
     $('#sensors-icon-letter').css('color', !list.length ? '#6c757d' : missing ? '#c62828' : '#2e7d32');
