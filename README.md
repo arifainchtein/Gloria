@@ -98,11 +98,11 @@ The nine LEDs sit in groups of 4, 4 and 1. In the firmware (`updateStatusLed()`)
 | 4 | RTC coin cell | green >= 2.7 V, orange >= 2.4 V, red below or no reading |
 | 5 | Flow | blue while the flow meter counts |
 | 6 | RS485 sensors | off = none, green = all answering, red = one missing |
-| 7 | (not used) | |
+| 7 | Main switch SW1 | yellow = OFF (pump will not run), green = on, off = cannot be read |
 | 8 | Pump mode | green = AUTO, blue = MANUAL |
-| 9 | Pump | red = main switch SW1 OFF (pump will not run), yellow = switch on but pump not running, green = running, flashing red = stopped for no flow |
+| 9 | Pump | off = not running, green = running, flashing red = stopped for no flow |
 
-All nine yellow: AUTO could run, but a device the pump rule uses is not heard, so the pump is off. LEDs 5-8 red and LED 9 flashing red: the pump ran with no flow and was stopped. Press START or clear the fault on the web page. The LEDs are off at night and on a low battery, and they flash on and off while CLOUDY.
+All nine yellow: AUTO could run, but a device the pump rule uses is not heard, so the pump is off. LEDs 5, 6 and 8 red and LED 9 flashing red: the pump ran with no flow and was stopped. Press START or clear the fault on the web page. The LEDs are off at night and on a low battery, and they flash on and off while CLOUDY.
 
 ## RS485 sensors (plug and play)
 

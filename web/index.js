@@ -692,9 +692,52 @@ function showPumpCard() {
     if (st.sw1 === 'open') detail += ' · main switch OFF';
     $('#gloria-pump-detail').text(detail);
     show('gloria-pump');
+    showLeds(st);
     $('#gloria-flow-value').text(fixed(st.flow, 1));
     $('#gloria-flow-detail').text(fixed(st.total, 0) + ' L since start-up');
     show('gloria-flow');
+}
+
+// ---- the nine status LEDs, as the board shows them (updateStatusLed() in Gloria.ino), grouped 4 | 4 | 1
+// Each LED: its name and what each colour means. Colours arrive as "#rrggbb" (FastLED's CRGB values).
+var LED_COLOURS = {'#008000': 'green', '#0000ff': 'blue', '#ff0000': 'red', '#ff8c00': 'orange', '#ffc800': 'yellow',
+    '#ffffff': 'white', '#000000': 'off'};
+var LED_SHOWN = {green: '#2ecc40', blue: '#1e6fff', red: '#e8262b', orange: '#ff8c00', yellow: '#ffc800', white: '#ffffff'};
+var LED_INFO = [
+    ['WiFi', {green: 'access point', blue: 'internet', orange: 'no internet', off: 'off'}],
+    ['LoRa', {green: 'active', blue: 'relay mode', red: 'failed', white: 'sending'}],
+    ['Annabelle', {green: 'heard', red: 'not heard'}],
+    ['RTC cell', {green: 'good', orange: 'low', red: 'replace'}],
+    ['Flow', {blue: 'flowing', off: 'no flow'}],
+    ['RS485', {green: 'all ok', red: 'one missing', off: 'none'}],
+    ['Switch', {green: 'on', yellow: 'OFF', off: 'not read'}],
+    ['Mode', {green: 'AUTO', blue: 'MANUAL'}],
+    ['Pump', {green: 'running', off: 'off'}]
+];
+
+function showLeds(st) {
+    if (!st.leds) return;  // firmware older than the LED row
+    var stale = st.stale;
+    function cell(i) {
+        var name = LED_COLOURS[String(st.leds[i]).toLowerCase()] || 'off';
+        var shown = LED_SHOWN[name];
+        var faultLed = st.fault && name === 'red' && (i === 4 || i === 5 || i === 7 || i === 8);  // no-flow fault
+        var text = stale ? 'data stale' : faultLed ? 'no flow' : (LED_INFO[i][1][name] || name);
+        var blink = i === 8 && st.fault && !stale;
+        var dot = shown ? 'background:' + shown + ';box-shadow:0 0 6px ' + shown + ';' : 'background:#e3e6ea;border:1px solid #c8ccd2;';
+        if (name === 'white') dot += 'border:1px solid #c8ccd2;';
+        return '<div style="width:50px;text-align:center;flex:0 0 auto;">' +
+            '<div class="' + (blink ? 'gloria-led-blink' : '') + '" style="width:18px;height:18px;border-radius:50%;margin:0 auto 3px auto;box-sizing:border-box;' + dot + '"></div>' +
+            '<div style="font-size:10px;font-weight:bold;line-height:1.2;">' + LED_INFO[i][0] + '</div>' +
+            '<div style="font-size:9px;color:#888;line-height:1.2;">' + text + '</div></div>';
+    }
+    function group(from, to) { var h = ''; for (var i = from; i < to; i++) h += cell(i); return '<div style="display:flex;">' + h + '</div>'; }
+    var note = st.ledsDark === 'low battery' ? 'LEDs are off on the board (low battery)'
+        : st.ledsDark === 'night' ? 'LEDs are dark on the board at night; this is what they stand for'
+        : stale ? 'All yellow: a device the pump rule uses is not heard, pump off' : '';
+    $('#gloria-leds').html('<div style="display:flex;flex-wrap:wrap;justify-content:center;column-gap:14px;row-gap:8px;">' +
+        group(0, 4) + group(4, 8) + group(8, 9) + '</div>' +
+        (note ? '<div style="text-align:center;font-size:11px;color:#9a7400;margin-top:4px;">' + note + '</div>' : ''));
 }
 
 // ---- the editor

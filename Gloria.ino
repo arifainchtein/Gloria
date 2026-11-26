@@ -371,6 +371,10 @@ bool foundShieldSensorADC = false;
 bool foundShieldConfigADC = false;
 bool foundSw1Sense = false;  // U1 AIN3 (rev 1) or the config expander's GP5 (rev 2)
 bool pumpFaultBlinkOn = true;  // LED 8 flash phase while the no-flow fault is latched
+// The colour each status LED stands for, for the web page (GetPumpData "leds"): set by updateStatusLed() whether or
+// not the LEDs are lit (night, CLOUDY), black in COMMA / NO_LED. LED 8 holds red, not the flash phase, during a fault.
+uint32_t ledMeaning[9] = {0};
+bool awakeDark = false;  // awake with the LEDs and OLED off (night / low light), see ledsShow()
 uint8_t shieldConfigAddr = GLORIA_ADS_CONFIG_ADDR;
 bool shieldPowered = false;
 bool pumpRelayOn = false;     // GPIO17 level we drive; the relay only closes if SW1 is closed too
@@ -1353,6 +1357,15 @@ void fillPumpData(JsonDocument &json) {
   st["fault"] = pumpDryRunFault;
   st["sw1"] = foundSw1Sense ? (emergencyClosed ? "closed" : "open") : "n/a";
   st["applying"] = (bool)pumpRulePendingSet;
+  // the status LEDs (updateStatusLed): what each one stands for, "#rrggbb", "#000000" = off
+  JsonArray leds = st["leds"].to<JsonArray>();
+  for (uint8_t i = 0; i < 9; i++) {
+    char hex[8];
+    snprintf(hex, sizeof(hex), "#%06lx", (unsigned long)ledMeaning[i]);
+    leds.add(hex);
+  }
+  uint8_t op = langleyData.operatingStatus;
+  st["ledsDark"] = awakeDark ? "night" : (op == OPERATING_STATUS_COMMA || op == OPERATING_STATUS_NO_LED) ? "low battery" : "";
 
   portENTER_CRITICAL(&pumpRuleMux);
   PumpRule r = pumpRulePendingSet ? pumpRulePending : pumpRule;
@@ -1709,7 +1722,6 @@ bool relayDark = false;      // dark and awake while the relay is on (reported o
 // Gloria never duty-cycles (Ari, 2026-11-25): the RS485 rain sensor and the soil reference probe must be read
 // around the clock. Where Langley would deep-sleep (SLEEP / CLOUDY / NO_LED) Gloria stays awake with the
 // status LEDs blank and the OLED switched off (awakeDark). Only COMMA, a critically low battery, still sleeps.
-bool awakeDark = false;
 bool relayAwakeOk = false;   // battery above the limit (with hysteresis)
 
 // Every LED update goes through here: blank while awake and dark.
@@ -2445,16 +2457,16 @@ void updateDisplays() {
 //   3 RTC coin cell: green >= 2.7 V, orange >= 2.4 V, red below (or no reading)
 //   4 flow: blue while the flow meter counts
 //   5 RS485 sensors: off = none found, green = all answering, red = one is missing
-//   6 off
+//   6 main switch SW1 (Ari, 2026-11-27): yellow = OFF (pump will not run), green = on, off = cannot be read
 //   7 pump mode: green = AUTO, blue = MANUAL
-//   8 pump (Ari, 2026-11-27): red = main switch SW1 off (pump will not run), yellow = switch on but the
-//     pump is not running, green = running, red flashing = stopped for no flow (blinkPumpFaultLed())
+//   8 pump: off = not running, green = running, red flashing = stopped for no flow (blinkPumpFaultLed())
 //   all yellow: AUTO could run but a device the rule uses is stale - pump off
-//   4-7 red and 8 flashing red: pump stopped for no flow - press START to clear
+//   4, 5, 7 red and 8 flashing red: pump stopped for no flow - press START to clear (6 keeps showing SW1)
 // deviceviews-detail.js (gloriaLedRow) shows the same colours on the Gloria card - keep the two in step.
 void updateStatusLed() {
   // COMMA / NO_LED: battery protection takes priority over status indication - LEDs off (as Langley).
   if (langleyData.operatingStatus == OPERATING_STATUS_COMMA || langleyData.operatingStatus == OPERATING_STATUS_NO_LED) {
+    memset(ledMeaning, 0, sizeof(ledMeaning));
     FastLED.clear(true);
     return;
   }
@@ -2462,14 +2474,10 @@ void updateStatusLed() {
   bool isCloudy = (langleyData.operatingStatus == OPERATING_STATUS_CLOUDY);
   bool cloudySkip = isCloudy && !cloudyLedCycleOn;
   if (isCloudy) cloudyLedCycleOn = !cloudyLedCycleOn;
-  if (cloudySkip) {
-    FastLED.clear(true);
-    return;
-  }
 
   if (pumpDataStale) {
     fill_solid(statusLeds, NUM_STATUS_LEDS, CRGB(255, 200, 0));
-    ledsShow();
+    showStatusLeds(cloudySkip);
     return;
   }
 
@@ -2488,12 +2496,27 @@ void updateStatusLed() {
   }
   if (flowRateLpm > 0) statusLeds[4] = CRGB::Blue;
   if (rs485Bus.deviceCount()) statusLeds[5] = rs485Bus.anyMissing() ? CRGB::Red : CRGB::Green;
+  if (foundSw1Sense) statusLeds[6] = emergencyClosed ? CRGB::Green : CRGB(255, 200, 0);
   statusLeds[7] = autoMode() ? CRGB::Green : CRGB::Blue;
-  statusLeds[8] = mainSwitchOff() ? CRGB::Red : pumpRelayOn ? CRGB::Green : CRGB(255, 200, 0);
+  if (pumpRelayOn) statusLeds[8] = CRGB::Green;
   if (pumpDryRunFault) {
-    for (int i = 4; i <= 7; i++) statusLeds[i] = CRGB::Red;
-    statusLeds[8] = pumpFaultBlinkOn ? CRGB::Red : CRGB::Black;
+    statusLeds[4] = statusLeds[5] = statusLeds[7] = CRGB::Red;
+    statusLeds[8] = CRGB::Red;
   }
+  showStatusLeds(cloudySkip);
+}
+
+// Keeps what the LEDs stand for in ledMeaning, then lights them - or not, on CLOUDY's off cycle. During a fault
+// LED 8 is red in ledMeaning and flashes on the board.
+void showStatusLeds(bool cloudySkip) {
+  for (uint8_t i = 0; i < NUM_STATUS_LEDS && i < 9; i++) {
+    ledMeaning[i] = ((uint32_t)statusLeds[i].r << 16) | ((uint32_t)statusLeds[i].g << 8) | statusLeds[i].b;
+  }
+  if (cloudySkip) {
+    FastLED.clear(true);
+    return;
+  }
+  if (pumpDryRunFault && !pumpDataStale && !pumpFaultBlinkOn) statusLeds[8] = CRGB::Black;
   ledsShow();
 }
 
