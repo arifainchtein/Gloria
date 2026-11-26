@@ -98,7 +98,7 @@
 // ============================================================
 // Firmware version, shown on the OLED splash at boot and printed on serial. Matches the factory's release number
 // (Release v<N> commits, GitHub release <N>): bump it before each export. v5 was the last release before this was added.
-#define FIRMWARE_VERSION 6
+#define FIRMWARE_VERSION 7
 
 #define LED_DATA_PIN 16        // WS2812B chain data through R9 330
 #define PUMP_RELAY_PIN 17      // Q3 gate; HIGH = relay on = pump allowed to run (NC opens). Only closes if SW1 is closed
@@ -1088,11 +1088,15 @@ int heardFind(uint8_t type, const char *name) {
   return -1;
 }
 
-// A level from a sonar distance: measured is the distance down to the surface (as Daffodil's Viewer).
-bool levelFrom(float measured, float height, bool percent, float &v) {
+// A level from a sonar distance: measured is the distance down to the surface (as Daffodil's Viewer). The % is of
+// fullDepth when the device sends one (a Daffodil's Level Setup "Full depth", troughlevelmaximumcm - the same maths
+// as the website and the Pi's "Trough Level"), else of the whole height. 2026-11-27: Pool at 128 cm showed 63.4 %
+// (of the 201.8 cm sensor height) here and 95 % (of its 135 cm full depth) on the Pi.
+bool levelFrom(float measured, float height, bool percent, float &v, float fullDepth = 0) {
   if (measured <= 0 || height <= 0) return false;  // -99 = no reading
   v = height - measured;
-  if (percent) v = v / height * 100.0f;
+  if (v < 0) v = 0;
+  if (percent) v = v / (fullDepth > 0 ? fullDepth : height) * 100.0f;
   return true;
 }
 
@@ -1105,7 +1109,7 @@ bool heardFieldValue(uint8_t fi, const uint8_t *raw, float &v) {
         memcpy(&d, raw, sizeof(d));
         switch (fi) {
           case PF_DA_LEVEL_CM: return levelFrom(d.measuredHeight, d.maximumScepticHeight, false, v);
-          case PF_DA_LEVEL_PCT: return levelFrom(d.measuredHeight, d.maximumScepticHeight, true, v);
+          case PF_DA_LEVEL_PCT: return levelFrom(d.measuredHeight, d.maximumScepticHeight, true, v, d.troughlevelmaximumcm);
           case PF_DA_FLOW1: v = d.flowRate; return v >= 0;
           case PF_DA_FLOW2: v = d.flowRate2; return v >= 0;
           case PF_DA_OUTDOOR_TEMP: v = d.outdoortemperature; return v != -99;
@@ -1389,13 +1393,28 @@ void pumpControl() {
 
 // ---- Web page (GloriaWifiManager /GloriaServlet) - these run on the web server task ----
 
-// The authenticator code, checked at this unit's clock and one period either side, with
-// generateCodeAt() - it does not touch the code history loop() uses (checkCode() does).
+// The authenticator code typed on the web page, checked at real UTC (getCurrentTimeInSeconds, the epoch) and one
+// 30 s step either side - as Annabelle's verifyUserCodeInWindow() and the phone's authenticator. NOT the code time
+// (getTimeForCodeGeneration: the RTC wall clock counted as UTC, an hour ahead of the epoch on 2026-11-26), only for the codes
+// devices put in their packets: 2026-11-27 every phone code was rejected at once because this used the code time.
+// generateCodeAt() does not touch the code history loop() uses (checkCode() does).
 bool webCodeOk(long code) {
   if (code <= 0) return false;
-  long t = timeManager.getTimeForCodeGeneration(currentTimerRecord);
+  long t = timeManager.getCurrentTimeInSeconds(currentTimerRecord);
   for (int d = -30; d <= 30; d += 30)
     if (secretManager.generateCodeAt(t + d) == code) return true;
+  // Rejected: say on serial whether the code is this secret's at another time - a clock offset - or matches nowhere
+  // within +-14 h - a different secret in the authenticator app. Prints only the offset, never a code.
+  long found = LONG_MIN;
+  for (long off = 30; off <= 14L * 3600 && found == LONG_MIN; off += 30) {
+    if (secretManager.generateCodeAt(t + off) == code) found = off;
+    else if (secretManager.generateCodeAt(t - off) == code) found = -off;
+  }
+  if (found != LONG_MIN) {
+    Serial.printf("Web code rejected: it is this unit's code at %+ld s (%+.2f h) from real time - a clock offset\n", found, found / 3600.0);
+  } else {
+    Serial.println("Web code rejected: not this unit's code within +-14 h - the authenticator has a different secret");
+  }
   return false;
 }
 

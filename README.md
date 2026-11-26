@@ -34,7 +34,7 @@ Shield **J1** mates with Valentino **J3** (left). Shield **J4** mates with Valen
 | 1 | GPIO32 | Q1, digital input of terminal J6 pin 2 (analog is AIN2 on U2 through JP3) | | GPIO5 | SW2 AUTO/MANUAL switch (R3 47k pull-up) |
 | 2 | GPIO33 | Q6, digital input of terminal J3 pin 2 (analog is AIN0 on U2 through JP8) | | GPIO18 | Q7, digital input of terminal J3 pin 1 (analog is AIN1 on U2 through JP7) |
 | 3 | GPIO16 | WS2812B LED chain data, through R9 330 | | GPIO23 | Q2, digital input of terminal J6 pin 1 (analog is AIN3 on U2 through JP4). Can also be a 1-wire bus, see below |
-| 4 | GPIO17 | Relay driver Q3, through R18 | | GPIO19 | U4 TPS2051 ~EN (LOW = OLED and LEDs on, R17 10k pull-up to V33) |
+| 4 | GPIO17 | Relay driver Q3, through R18 | | GPIO19 | U4 TPS2051 enable, active HIGH in practice although the symbol says ~EN (HIGH = OLED and LEDs on, R17 10k pull-up to V33) |
 | 5 | V33 | 3.3 V from Valentino | | SDA | I2C SDA: ADS1115 U1 and U2, OLED |
 | 6 | GPIO27 | START button S2 (R11 47k pull-up) | | SCL | I2C SCL: ADS1115 U1 and U2, OLED |
 | 7 | NC | Not connected (VDD on Valentino J3) | | V33 | 3.3 V from Valentino |
@@ -69,7 +69,7 @@ Everything on the bus once the shield is fitted, in address order. Reference des
 | 0x4A | ADS1115 (U1) | Gloria | Config DIP on AIN2, emergency-switch sense on AIN3 (ADDR to SDA) |
 | 0x51 | PCF8563 (U3) | Valentino | Real-time clock |
 
-The Valentino rows come from the `ValentinoTest` / `TestGloria` sketch defines. Both Gloria ADS1115 chips are on the always-on `V50`. The OLED is on `V50_SW`, so it only answers when GPIO19 is LOW.
+The Valentino rows come from the `ValentinoTest` / `TestGloria` sketch defines. Both Gloria ADS1115 chips are on the always-on `V50`. The OLED is on `V50_SW`, so it only answers when GPIO19 is HIGH. On board 2, U1 and U2 also did not answer at boot until `V50_SW` was on (2026-11-27), so the firmware switches the rail on before looking for them.
 
 ## Sensor terminals
 
