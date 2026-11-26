@@ -2509,8 +2509,11 @@ GloriaData buildGloriaData() {
   memcpy(g.devicename, langleyData.devicename, sizeof(g.devicename));
   memcpy(g.deviceshortname, langleyData.deviceshortname, sizeof(g.deviceshortname));
   memcpy(g.serialnumberarray, langleyData.serialnumberarray, sizeof(g.serialnumberarray));
-  g.secondsTime = codeTimeNow();
-  g.totpcode = secretManager.generateCodeAt(g.secondsTime);
+  // secondsTime: real epoch time, as LangleyData (the receivers compare it with their clock). The TOTP is at the
+  // code time, a different clock (getTimeForCodeGeneration): 2026-11-26 the first GloriaData used the code time
+  // here and arrived an hour ahead.
+  g.secondsTime = timeManager.getCurrentTimeInSeconds(currentTimerRecord);
+  g.totpcode = secretManager.generateCodeAt(codeTimeNow());
   g.batteryVoltage = langleyData.batteryVoltage;
   g.batteryCurrentMa = langleyData.batteryCurrentMa;
   g.solarVoltage = langleyData.solarVoltage;
@@ -2833,8 +2836,10 @@ void sendSensorSamples(bool force = false) {
     r.version = SENSOR_SAMPLE_VERSION;
     memcpy(r.devicename, langleyData.devicename, sizeof(r.devicename));
     memcpy(r.serialnumberarray, langleyData.serialnumberarray, sizeof(r.serialnumberarray));
-    r.secondsTime = codeTimeNow() - (long)((now - d.lastOkMs) / 1000);
-    r.totpcode = secretManager.generateCodeAt(r.secondsTime);
+    // when it was read, real epoch time (as GloriaData.secondsTime); the TOTP at the code time
+    long age = (long)((now - d.lastOkMs) / 1000);
+    r.secondsTime = timeManager.getCurrentTimeInSeconds(currentTimerRecord) - age;
+    r.totpcode = secretManager.generateCodeAt(codeTimeNow());
     r.sampleId = ++sensorSampleId;
     r.kind = d.role == MSB_ROLE_SOIL_TEST ? SAMPLE_TEST : SAMPLE_MONITOR;
     r.role = d.role;
