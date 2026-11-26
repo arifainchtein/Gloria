@@ -42,6 +42,8 @@
 #include <ErrorDefinitions.h>
 #include <Timer.h>
 #include <LangleyData.h>
+#include <GloriaData.h>          // what Gloria sends over LoRa since 2026-11-26 (was LangleyData)
+#include <SensorSampleRecord.h>  // RS485 sensor readings, shared with Paula2
 #include <LittleFS.h>
 #include <LangleyWifiManager.h>
 #include <SolarInfo.h>
@@ -2499,6 +2501,48 @@ bool langleyTxSample(int16_t &batteryDraw_mA, uint16_t &battery_mV) {
   return true;
 }
 
+// GloriaData from langleyData (power, radio, mode) and the pump state. Sensor readings go separately as
+// SensorSampleRecord (sendSensorSamples).
+GloriaData buildGloriaData() {
+  GloriaData g;
+  memset(&g, 0, sizeof(g));
+  memcpy(g.devicename, langleyData.devicename, sizeof(g.devicename));
+  memcpy(g.deviceshortname, langleyData.deviceshortname, sizeof(g.deviceshortname));
+  memcpy(g.serialnumberarray, langleyData.serialnumberarray, sizeof(g.serialnumberarray));
+  g.secondsTime = codeTimeNow();
+  g.totpcode = secretManager.generateCodeAt(g.secondsTime);
+  g.batteryVoltage = langleyData.batteryVoltage;
+  g.batteryCurrentMa = langleyData.batteryCurrentMa;
+  g.solarVoltage = langleyData.solarVoltage;
+  g.solarCurrentMa = langleyData.solarCurrentMa;
+  g.estimatedRuntime = langleyData.estimatedRuntime;
+  g.overnightMah = langleyData.overnightMah;
+  g.temperature = langleyData.temperature;
+  g.batteryTemperature = langleyData.batteryTemperature;
+  g.rtcBatVolt = langleyData.rtcBatVolt;
+  g.batteryChemistry = langleyData.batteryChemistry;
+  g.operatingStatus = langleyData.operatingStatus;
+  g.sleepTime = langleyData.sleepTime;
+  g.wifiStatus = langleyData.wifiStatus;
+  g.opMode = langleyData.opMode;
+  g.relayStatus = relay.on ? 1 : 0;
+  g.pumpOn = pumpRelayOn ? 1 : 0;
+  g.autoMode = autoMode() ? 1 : 0;
+  g.pumpFault = pumpDryRunFault ? 1 : 0;
+  g.emergencyOpen = emergencyClosed ? 0 : 1;
+  g.pumpReason = (uint8_t)pumpReason;
+  g.flowRateLpm = flowRateLpm;
+  g.flowTotalLitres = flowTotalLitres;
+  g.sensorCount = rs485Bus.deviceCount();
+  static ModbusSensorDevice devs[MSB_MAX_DEVICES];
+  uint8_t n = rs485Bus.snapshot(devs);
+  for (uint8_t i = 0; i < n; i++) if (devs[i].status == MSB_STATUS_MISSING) g.sensorsMissing++;
+  g.latitude = langleyData.latitude;
+  g.longitude = langleyData.longitude;
+  g.altitude = langleyData.altitude;
+  return g;
+}
+
 // sleepSeconds > 0 marks the pre-sleep packet: Annabelle then holds weather replies and device
 // commands for the moment this unit listens after its VitalSigns (see listenForReplies()).
 uint8_t sendLangleyData(long sleepSeconds = 0) {
@@ -2511,11 +2555,9 @@ uint8_t sendLangleyData(long sleepSeconds = 0) {
   langleyData.wifiStatus = wifiStatusCode();
   langleyData.opMode = weatherIsFresh() ? 0x02 : 0x00;  // bit 1, same as Daffodil's opMode
 
-  LangleyData dataToSend = langleyData;
-  // sent by this Langley itself - a relay (Paula, Chinampa) puts its own name here (2026-11-11)
-  memset(dataToSend.sentbyarray, 0, sizeof(dataToSend.sentbyarray));
-  // its own relay mode, for the "Relay" badge on the device views (2026-11-13, LangleyData.relayStatus)
-  dataToSend.relayStatus = relay.on ? 1 : 0;
+  // GloriaData since 2026-11-26: Annabelle showed Gloria as a Langley while it sent LangleyData.
+  // langleyData stays the in-memory state the web page and serial use; this copies it out.
+  GloriaData dataToSend = buildGloriaData();
   dataToSend.checksum = 0;
   dataToSend.checksum = calculateChecksum(dataToSend);
 
@@ -2737,6 +2779,82 @@ uint8_t buildI2CStatusMask() {
   return mask;
 }
 
+// One packet with CAD + back-off, like sendVitalSigns(). Leaves the radio listening.
+uint8_t loraSendPacket(const uint8_t *bytes, size_t len) {
+  if (!loraActive) return LORA_INIT_FAILED;
+  LoRa_txMode();
+  uint8_t result = LORA_OK;
+  int retries = 0;
+  bool keepGoing = true;
+  while (keepGoing) {
+    LoRaError cadResult = performCAD();
+    if (cadResult == LORA_OK) {
+      LoRa.beginPacket();
+      LoRa.write(bytes, len);
+      result = LoRa.endPacket(false) ? LORA_OK : LORA_TX_FAILED;
+      keepGoing = false;
+    } else if (cadResult == LORA_CHANNEL_BUSY) {
+      delay(random(MIN_BACKOFF * (1 << retries), MAX_BACKOFF * (1 << retries)));
+      retries++;
+      keepGoing = (retries < MAX_RETRIES);
+      if (!keepGoing) result = LORA_MAX_RETRIES_REACHED;
+    } else {
+      result = cadResult;
+      keepGoing = false;
+    }
+  }
+  LoRa_rxMode();
+  return result;
+}
+
+// RS485 sensor readings to Annabelle (2026-11-26): one SensorSampleRecord per identified sensor that answered
+// recently, every SENSOR_SAMPLE_INTERVAL_MS (and soon after the first good reading). Soil changes slowly; the
+// rain sensor will want its own, faster rule once its driver exists. A sensor with role "Soil test" (a bench
+// test of bought soil) is sent as SAMPLE_TEST, so it is never taken for the reference site.
+#define SENSOR_SAMPLE_INTERVAL_MS (10UL * 60UL * 1000UL)
+#define SENSOR_SAMPLE_FIRST_MS (60UL * 1000UL)  // first samples a minute after boot, once the sensors were read
+uint32_t lastSensorSamplesMs = 0;
+uint16_t sensorSampleId = 0;
+
+void sendSensorSamples(bool force = false) {
+  uint32_t now = millis();
+  bool due = force || (lastSensorSamplesMs == 0 ? now > SENSOR_SAMPLE_FIRST_MS : now - lastSensorSamplesMs >= SENSOR_SAMPLE_INTERVAL_MS);
+  if (!due || !loraActive) return;
+  lastSensorSamplesMs = now ? now : 1;
+  static ModbusSensorDevice devs[MSB_MAX_DEVICES];
+  uint8_t n = rs485Bus.snapshot(devs);
+  for (uint8_t i = 0; i < n; i++) {
+    const ModbusSensorDevice &d = devs[i];
+    if (d.driver < 0 || d.status != MSB_STATUS_OK || d.lastOkMs == 0 || now - d.lastOkMs > 60000UL) continue;
+    const ModbusSensorDriver &drv = MODBUS_SENSOR_DRIVERS[d.driver];
+    SensorSampleRecord r;
+    memset(&r, 0, sizeof(r));
+    r.recordType = SENSOR_SAMPLE_TYPE;
+    r.version = SENSOR_SAMPLE_VERSION;
+    memcpy(r.devicename, langleyData.devicename, sizeof(r.devicename));
+    memcpy(r.serialnumberarray, langleyData.serialnumberarray, sizeof(r.serialnumberarray));
+    r.secondsTime = codeTimeNow() - (long)((now - d.lastOkMs) / 1000);
+    r.totpcode = secretManager.generateCodeAt(r.secondsTime);
+    r.sampleId = ++sensorSampleId;
+    r.kind = d.role == MSB_ROLE_SOIL_TEST ? SAMPLE_TEST : SAMPLE_MONITOR;
+    r.role = d.role;
+    strncpy(r.driver, drv.id, sizeof(r.driver) - 1);
+    r.sensorAddress = d.address;
+    r.valueCount = min((int)drv.valueCount, SENSOR_SAMPLE_VALUES);
+    for (uint8_t k = 0; k < SENSOR_SAMPLE_VALUES; k++) r.values[k] = k < r.valueCount ? d.values[k] : NAN;
+    r.latitude = langleyData.latitude;
+    r.longitude = langleyData.longitude;
+    r.altitude = langleyData.altitude;
+    r.hdop = 0;  // the configured site, not a GPS fix
+    r.checksum = 0;
+    r.checksum = calculateChecksum(r);
+    delay(VITAL_SIGNS_GAP_MS);  // Annabelle has one LoRa FIFO: space the packets out
+    uint8_t res = loraSendPacket((const uint8_t *)&r, sizeof(r));
+    if (debug) Serial.printf("Sensor sample #%u %s#%u (%s) sent: %s\n", r.sampleId, drv.id, d.address,
+                             modbusSensorRoleName(d.role), res == LORA_OK ? "ok" : "failed");
+  }
+}
+
 // Sends the VitalSignsRecord VITAL_SIGNS_GAP_MS after the data packet (Annabelle has one LoRa
 // FIFO). Same CAD + backoff as sendLangleyData(), without the TX summary hooks - each record
 // reports the DATA packet's transmit.
@@ -2794,8 +2912,7 @@ void setup() {
 
   if (debug) Serial.println("Gloria starting...");
   if (debug) {
-    Serial.print("LangleyData size=");
-    Serial.println(sizeof(LangleyData));
+    Serial.printf("GloriaData size=%u  SensorSampleRecord size=%u\n", (unsigned)sizeof(GloriaData), (unsigned)sizeof(SensorSampleRecord));
   }
 
   pinMode(WATCHDOG_DONE, OUTPUT);
@@ -3234,6 +3351,7 @@ void loop() {
         if (millis() > VITAL_SIGNS_AWAKE_INTERVAL_MS && millis() - lastVitalSignsMs > VITAL_SIGNS_AWAKE_INTERVAL_MS) {
           sendVitalSigns();
         }
+        sendSensorSamples();
       }
     }
   }
@@ -3302,6 +3420,9 @@ void loop() {
     } else if (command.startsWith("ForgetSensor")) {
       rs485Bus.requestForget((uint8_t)generalFunctions.getValue(command, '#', 1).toInt());
       Serial.println(F("Ok-ForgetSensor (found again at the next scan if it is still plugged in)"));
+    } else if (command.startsWith("SendSensorSamples")) {
+      sendSensorSamples(true);
+      Serial.println(F("Ok-SendSensorSamples"));
     } else if (command.startsWith("SensorRole")) {
       String r = generalFunctions.getValue(command, '#', 2);
       int8_t role = modbusSensorRoleFromId(r.c_str());
