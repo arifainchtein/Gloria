@@ -14,13 +14,21 @@
 
 <body style="margin:auto">
     <div class="container text-center container-fluid" style="margin-top:20px">
-        <div class="row">
-            <div class="col-sm-12 col-med-3 col-lg-3 row"><img class="col-3" src="assets/img/Gloria.svg">
-                <div class="col-7">
-                    <h5 id="host-name" class="show-raw-data" style="font-size:24px;margin-top:20px"></h5>
-                    <h6 id="time" style="font-size:16px"></h6>
-                </div><div class="col-1" style="display:flex;flex-direction:column;align-items:center;"><a id="system-info-icon" href="#"><i class="fas fa-cog text-primary" style="font-size: 24px;margin-left: 5px;padding-top: 20px;"></i></a><a id="power-info-icon" href="#" title="Power"><i class="fas fa-bolt text-warning" style="font-size: 24px;margin-left: 5px;padding-top: 14px;"></i></a><a id="relay-info-icon" href="#" title="Relay" style="text-decoration:none;"><span id="relay-icon-letter" style="display:inline-block;font-size:22px;font-weight:bold;margin-left:5px;padding-top:12px;color:#6c757d;">R</span></a><a id="pump-info-icon" href="#" title="Pump rule" style="text-decoration:none;"><span id="pump-icon-letter" style="display:inline-block;font-size:22px;font-weight:bold;margin-left:5px;padding-top:12px;color:#6c757d;">P</span></a></div>
+        <!-- Header (2026-11-26): logo and name/time side by side, the six panel icons in one row below,
+             so the header stays short on a phone. -->
+        <div class="row align-items-center" style="max-width:640px;margin:auto;">
+            <div class="col-5"><img src="assets/img/Gloria.svg" style="width:100%;max-width:200px;"></div>
+            <div class="col-7">
+                <h5 id="host-name" class="show-raw-data" style="font-size:24px;margin:0;"></h5>
+                <h6 id="time" style="font-size:16px;margin-top:6px;"></h6>
             </div>
+        </div>
+        <div id="panel-icons" style="display:flex;justify-content:space-around;align-items:center;max-width:420px;margin:10px auto 0 auto;">
+            <a id="system-info-icon" href="#" title="Settings"><i class="fas fa-cog text-primary" style="font-size:26px;"></i></a>
+            <a id="power-info-icon" href="#" title="Power"><i class="fas fa-bolt text-warning" style="font-size:26px;"></i></a>
+            <a id="relay-info-icon" href="#" title="Relay" style="text-decoration:none;"><span id="relay-icon-letter" style="font-size:24px;font-weight:bold;color:#6c757d;">R</span></a>
+            <a id="pump-info-icon" href="#" title="Pump rule" style="text-decoration:none;"><span id="pump-icon-letter" style="font-size:24px;font-weight:bold;color:#6c757d;">P</span></a>
+            <a id="sensors-info-icon" href="#" title="RS485 sensors" style="text-decoration:none;"><span id="sensors-icon-letter" style="font-size:24px;font-weight:bold;color:#6c757d;">S</span></a>
         </div>
         <hr>
         <div class="row" style="margin-left:5px;margin-right:5px">
@@ -39,6 +47,11 @@
                     <div id="time-config" class="d-inline-flex" style="margin-top:5px;margin-bottom:10px">
                         <h6 style="font-size: 16px;width:35%;text-align:center;margin-top:15px;">Set Time:</h6>
                         <div class="btn-group" role="group" style="font-size: 16px;width:40%;text-align:left;"><button class="btn btn-primary btn-sm" id="manual-time-button" type="button" style="margin:10px;">Manually</button><button class="btn btn-primary btn-sm" id="internet-time-configure-button" type="button" style="margin:10px;">Internet</button></div>
+                    </div>
+                    <hr>
+                    <div id="display-config" style="margin-top:5px;margin-bottom:10px">
+                        <h5>Display</h5><p class="form-text">Seconds each OLED screen is shown (pump, sensors, RS485 sensors, power, comms).</p>
+                        <div class="input-group"><span class="input-group-text">Screen seconds</span><input class="form-control" type="number" min="1" max="60" step="1" id="screen-seconds" value="4"><button class="btn btn-success" id="save-screen-seconds-button" type="button">Save</button></div><small id="screen-seconds-status"></small>
                     </div>
                     <hr>
                     <div id="coordinates" style="margin-top:5px;">
@@ -124,6 +137,23 @@
                     <button class="btn btn-danger d-none" id="pump-clear-fault" type="button" style="margin-right:10px;">Clear no-flow fault</button>
                     <button class="btn btn-primary" id="pump-save" type="button" style="margin-right:10px;">Save rule</button>
                     <button class="btn btn-success" id="pump-info-close" type="button">Close</button>
+                </div>
+            </div>
+            <!-- RS485 sensors (2026-11-25) - the S under the P. Plug-and-play Modbus sensors found by ModbusSensorBus,
+                 filled by index.js from /GloriaServlet?formName=GetSensors. -->
+            <div id="sensors-info" class="col-sm-12 col-md-6 col-lg-6 card display-module d-none" style="margin-bottom:10px;">
+                <div class="card-body" style="padding:10px;text-align:left;">
+                    <h6 style="font-size:24px;text-align:center;">RS485 sensors</h6>
+                    <div id="sensors-status" style="font-size:14px;margin-bottom:8px;"></div>
+                    <div id="sensors-list"></div>
+                    <h6 class="pw-section">Settings</h6>
+                    <div class="form-check" style="margin-bottom:6px;"><input class="form-check-input" type="checkbox" id="sensors-auto-address"><label class="form-check-label" for="sensors-auto-address">Move each new sensor off its factory address, so the next one of the same model can be plugged in</label></div>
+                    <p class="form-text">Plug sensors in one at a time and wait for each to show here. A model the firmware does not know yet is not moved by itself: use Change address before plugging in the next one that may share its factory address. A quick scan runs every minute; a full scan checks every address (about 2 minutes).</p>
+                    <div id="sensors-addr-msg" style="font-size:13px;"></div>
+                    <div id="sensors-message" style="min-height:1.2em;font-size:14px;"></div>
+                    <button class="btn btn-primary" id="sensors-scan" type="button" style="margin-right:10px;">Scan now</button>
+                    <button class="btn btn-outline-primary" id="sensors-full-scan" type="button" style="margin-right:10px;">Full scan</button>
+                    <button class="btn btn-success" id="sensors-info-close" type="button">Close</button>
                 </div>
             </div>
             <div id="wifi-info" class="col-sm-12 col-md-3 col-lg-3 card display-module" style="margin-bottom:10px;">

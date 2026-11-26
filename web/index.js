@@ -9,10 +9,14 @@ $(document).ready(function() {
     // Live values: only redraw while the main cards are showing, so a config form being filled
     // in is never wiped out from under the user.
     loadPumpData(showPumpCard);
+    loadSensors(showSensorsIcon);
     setInterval(function() {
-        if ($('#wifi-configure').hasClass('d-none') && $('#system-info').hasClass('d-none') && $('#power-info').hasClass('d-none') && $('#relay-info').hasClass('d-none') && $('#pump-info').hasClass('d-none')) {
+        if ($('#wifi-configure').hasClass('d-none') && $('#system-info').hasClass('d-none') && $('#power-info').hasClass('d-none') && $('#relay-info').hasClass('d-none') && $('#pump-info').hasClass('d-none') && $('#sensors-info').hasClass('d-none')) {
             refreshData(true);
             loadPumpData(showPumpCard);
+            loadSensors(showSensorsIcon);
+        } else if (!$('#sensors-info').hasClass('d-none')) {
+            loadSensors(showSensorsCard);
         } else if (!$('#relay-info').hasClass('d-none')) {
             refreshData(false, true);  // the relay panel's counters keep moving
         } else if (!$('#pump-info').hasClass('d-none')) {
@@ -154,6 +158,25 @@ $(document).on('click', '#system-info-icon', function() {
     }
     $('#latitude').val(currentData.latitude == null ? '' : currentData.latitude);
     $('#longitude').val(currentData.longitude == null ? '' : currentData.longitude);
+});
+
+// OLED screen rotation time (Gloria's /GloriaServlet, GetDisplay / SetDisplay)
+$(document).on('click', '#system-info-icon', function() {
+    $('#screen-seconds-status').text('');
+    $.ajax({
+        type: 'GET', url: '/GloriaServlet', data: {formName: 'GetDisplay'}, dataType: 'json',
+        success: function(d) { if (d && d.screenSec) $('#screen-seconds').val(d.screenSec); }
+    });
+});
+
+$(document).on('click', '#save-screen-seconds-button', function() {
+    var v = parseInt($('#screen-seconds').val(), 10);
+    if (isNaN(v) || v < 1 || v > 60) { alert('Enter whole seconds from 1 to 60'); return; }
+    $.ajax({
+        type: 'POST', url: '/GloriaServlet', data: {formName: 'SetDisplay', screenSec: v},
+        success: function() { $('#screen-seconds-status').text('Saved: ' + v + ' s per screen'); },
+        error: ajaxError
+    });
 });
 
 $(document).on('click', '#system-info-cancel', function() {
@@ -562,10 +585,10 @@ function showRelayInfo() {
     if (!$('#relay-strong').data('touched')) $('#relay-strong').val(String(r.strongDbm));
     if (!$('#relay-minv').is(':focus') && r.minVolts !== undefined) $('#relay-minv').val(Number(r.minVolts).toFixed(1));
     if (r.minVolts !== undefined) {
+        // Gloria never sleeps except on a critically low battery (2026-11-25), so the min-volts limit no longer decides anything
         $('#relay-awake').html(!r.on ? ''
-            : r.keepingAwake ? '&#9790; Staying awake only to relay - battery ' + fixed(r.battery, 2) + ' V (LEDs and displays off)'
-            : r.battery >= r.minVolts ? 'Battery ' + fixed(r.battery, 2) + ' V - above ' + Number(r.minVolts).toFixed(1) + ' V, will stay awake to relay'
-            : '<span style="color:#c62828">Battery ' + fixed(r.battery, 2) + ' V - below ' + Number(r.minVolts).toFixed(1) + ' V: sleeps as usual, relays only while awake</span>');
+            : r.keepingAwake ? '&#9790; Awake and relaying with the LEDs and display off - battery ' + fixed(r.battery, 2) + ' V'
+            : '');
     }
     $('#relay-status').html(r.on
         ? '<b style="color:#2e7d32">ON</b> &middot; ' + r.sent + ' relayed, ' + r.strong + ' not relayed (strong), ' + r.dup + ' already relayed'
@@ -869,3 +892,123 @@ $(document).on('click', '#pump-stop-add', function() { pumpAddCondition('stop');
 $(document).on('click', '#pump-save', pumpSave);
 $(document).on('click', '#pump-clear-fault', pumpClearFault);
 $(document).on('click', '#pump-info-close', function() { pumpEdit = null; refreshScreen(); });
+
+// ---- RS485 sensors (2026-11-25) - the S under the P. /GloriaServlet?formName=GetSensors:
+// {scanning, progress, autoAddress, badReplies, lastBadAddress, lastBadBaud,
+//  devices:[{i, driver, name, addr, baud, fn, status, age, reads, fails, values:[{id,label,units,dec,v}], raw:[]}]}
+// The S is grey with no sensors, green when all answer, red when one is missing.
+var sensorsData = null;
+
+function loadSensors(then) {
+    $.ajax({
+        type: 'GET', url: '/GloriaServlet', data: {formName: 'GetSensors'}, dataType: 'json',
+        success: function(d) { sensorsData = d; if (then) then(); },
+        error: function() { if (then === showSensorsCard) $('#sensors-status').html('<span style="color:#c62828">Could not read the sensors</span>'); }
+    });
+}
+
+function showSensorsIcon() {
+    var list = sensorsData && sensorsData.devices || [];
+    var missing = list.some(function(d) { return d.status === 'missing'; });
+    $('#sensors-icon-letter').css('color', !list.length ? '#6c757d' : missing ? '#c62828' : '#2e7d32');
+}
+
+function sensorAge(s) { return s < 0 ? 'not read yet' : s < 90 ? s + ' s ago' : Math.round(s / 60) + ' min ago'; }
+
+function escapeHtml(t) { return String(t).replace(/[&<>"]/g, function(c) { return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]; }); }
+
+function showSensorsCard() {
+    showSensorsIcon();
+    var d = sensorsData;
+    if (!d) return;
+    var st = d.devices.length + ' sensor' + (d.devices.length === 1 ? '' : 's');
+    if (d.scanning) st += ' &middot; <b>scanning ' + d.progress + '%</b>';
+    if (d.badReplies) st += ' &middot; <span style="color:#c62828">' + d.badReplies + ' garbled replies (last from address ' + d.lastBadAddress + ', ' + d.lastBadBaud
+        + ' baud): two sensors on one address, A/B swapped, or noise</span>';
+    $('#sensors-status').html(st);
+    if (!$('#sensors-auto-address').is(':focus')) $('#sensors-auto-address').prop('checked', !!d.autoAddress);
+    $('#sensors-addr-msg').html(d.addrMsg ? 'Address change: ' + escapeHtml(d.addrMsg) + (d.addrBusy ? ' <b>(running)</b>' : '') : '');
+    // The card refreshes itself: leave the list alone while a role is being picked or an address typed
+    if ($('#sensors-list').find(':focus').length || $('#sensors-list .sensors-addr-form:visible').length) return;
+    var roles = d.roles || [];
+    var h = '';
+    if (!d.devices.length) h = '<p>No sensors found yet. Check sensor power and the A/B wires (swap them if unsure), then press Scan now.</p>';
+    d.devices.forEach(function(s) {
+        var colour = s.status === 'ok' ? '#2e7d32' : s.status === 'missing' ? '#c62828' : '#6c757d';
+        h += '<div class="card" style="margin-bottom:8px;"><div class="card-body" style="padding:8px;">';
+        h += '<div><b>' + escapeHtml(s.name) + '</b> <span style="color:' + colour + '">' + s.status + '</span>'
+            + '<button class="btn btn-link btn-sm sensors-forget" data-i="' + s.i + '" type="button" style="float:right;padding:0;">Forget</button></div>';
+        h += '<div style="font-size:12px;color:#6c757d;">Address ' + s.addr + ' &middot; ' + s.baud + ' baud &middot; ' + sensorAge(s.age)
+            + ' &middot; ' + s.reads + ' reads, ' + s.fails + ' failed'
+            + ' <button class="btn btn-link btn-sm sensors-addr-open" data-i="' + s.i + '" type="button" style="padding:0 0 0 6px;font-size:12px;vertical-align:baseline;">Change address</button></div>';
+        h += '<div style="font-size:13px;margin-top:4px;">Used as <select class="sensors-role" data-i="' + s.i + '" style="font-size:13px;">';
+        roles.forEach(function(r) { h += '<option value="' + r.id + '"' + (r.id === s.role ? ' selected' : '') + '>' + escapeHtml(r.name) + '</option>'; });
+        h += '</select></div>';
+        var unknown = s.driver === 'unknown';
+        h += '<div class="sensors-addr-form" data-i="' + s.i + '" style="display:none;font-size:13px;margin-top:6px;padding:6px;border:1px solid #dee2e6;border-radius:4px;">'
+            + 'New address (1-247): <input class="sensors-addr-new" type="number" min="1" max="247" style="width:70px;"> '
+            + (unknown ? '<br>Address register <input class="sensors-addr-reg" type="text" value="0x07D0" style="width:80px;"> '
+                       + 'function <select class="sensors-addr-fn"><option value="6">06</option><option value="16">10 (16)</option></select>'
+                       + '<div style="color:#6c757d;">No driver for this model yet: 0x07D0 with function 06 is the usual layout; check its manual.</div>'
+                       : '<span style="color:#6c757d;">(the model\'s own address register)</span>')
+            + '<div style="margin-top:4px;"><button class="btn btn-primary btn-sm sensors-addr-go" data-i="' + s.i + '" type="button">Move</button> '
+            + '<button class="btn btn-link btn-sm sensors-addr-cancel" type="button">Cancel</button></div></div>';
+        if (s.values) {
+            h += '<table class="table table-sm" style="margin:4px 0 0 0;font-size:14px;">';
+            s.values.forEach(function(v) {
+                h += '<tr><td>' + escapeHtml(v.label) + '</td><td style="text-align:right;">' + (v.v === undefined ? '--' : Number(v.v).toFixed(v.dec))
+                    + '</td><td>' + escapeHtml(v.units) + '</td></tr>';
+            });
+            h += '</table>';
+        }
+        if (s.driver === 'unknown') {
+            h += '<div style="font-size:13px;margin-top:4px;">Not a known model yet. '
+                + (s.fn ? 'Function ' + s.fn + ', registers from 0: <code>' + s.raw.join(' ') + '</code>. Change what it measures and watch which register moves; '
+                        : 'It only answers with Modbus exceptions; ')
+                + 'a driver for it can then be added to the firmware.</div>';
+        }
+        h += '</div></div>';
+    });
+    $('#sensors-list').html(h);
+}
+
+function sensorsPost(data, okText) {
+    $.ajax({
+        type: 'POST', url: '/GloriaServlet', data: data,
+        success: function() { $('#sensors-message').html(okText); setTimeout(function() { loadSensors(showSensorsCard); }, 1000); },
+        error: function(x) { $('#sensors-message').html('<span style="color:#c62828">' + escapeHtml(x.responseText || 'Failed') + '</span>'); }
+    });
+}
+
+$(document).on('click', '#sensors-info-icon', function() {
+    stopPowerInfo();
+    $('.display-module').removeClass('d-block').addClass('d-none');
+    $('#sensors-info').removeClass('d-none').addClass('d-block');
+    $('#sensors-message').html('');
+    loadSensors(showSensorsCard);
+});
+$(document).on('click', '#sensors-info-close', function() { refreshScreen(); });
+$(document).on('click', '#sensors-scan', function() { sensorsPost({formName: 'ScanSensors', full: 0}, 'Quick scan started'); });
+$(document).on('click', '#sensors-full-scan', function() { sensorsPost({formName: 'ScanSensors', full: 1}, 'Full scan started (about 2 minutes)'); });
+$(document).on('change', '#sensors-auto-address', function() {
+    sensorsPost({formName: 'SetSensorAutoAddress', on: $(this).is(':checked') ? 1 : 0}, 'Saved');
+});
+$(document).on('change', '.sensors-role', function() {
+    var sel = $(this);
+    sensorsPost({formName: 'SetSensorRole', i: sel.data('i'), role: sel.val()}, 'Role saved');
+    sel.blur();
+});
+$(document).on('click', '.sensors-addr-open', function() {
+    $('#sensors-list .sensors-addr-form[data-i="' + $(this).data('i') + '"]').show().find('.sensors-addr-new').focus();
+});
+$(document).on('click', '.sensors-addr-cancel', function() { $(this).closest('.sensors-addr-form').hide(); loadSensors(showSensorsCard); });
+$(document).on('click', '.sensors-addr-go', function() {
+    var f = $(this).closest('.sensors-addr-form');
+    var data = {formName: 'SetSensorAddress', i: $(this).data('i'), addr: f.find('.sensors-addr-new').val()};
+    if (f.find('.sensors-addr-reg').length) { data.reg = f.find('.sensors-addr-reg').val(); data.fn = f.find('.sensors-addr-fn').val(); }
+    f.hide();
+    sensorsPost(data, 'Address change started');
+});
+$(document).on('click', '.sensors-forget', function() {
+    sensorsPost({formName: 'ForgetSensor', i: $(this).data('i')}, 'Forgotten (it comes back at the next scan if it is still plugged in)');
+});

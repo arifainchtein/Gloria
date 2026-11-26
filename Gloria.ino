@@ -56,6 +56,7 @@
 #include <DigitalStablesData.h>  // heard from Daffodils (e.g. Pool), for the pump rule
 #include <ChinampaData.h>
 #include "GloriaPumpRule.h"
+#include <ModbusSensorBus.h>  // plug-and-play RS485 sensors (2026-11-25)
 
 // ============================================================
 // Pin definitions - Valentino base board
@@ -105,6 +106,11 @@
 #define SENSOR_J3P1_PIN 18     // J3 pin 1 (JP6, Q7); analog U2 AIN1 (JP7)
 #define SENSOR_J6P2_PIN 32     // J6 pin 2 (JP1, Q1); analog U2 AIN2 (JP3)
 #define SENSOR_J6P1_PIN 23     // J6 pin 1 (JP2, Q2); analog U2 AIN3 (JP4)
+// This batch's sensor terminals (2026-11-22, assumed for now): flow meter on GPIO23, RS485 sensors on the
+// other three through a Clipsall MAX485 board (~RE tied to GND, so it hears its own request as an echo).
+#define RS485_TX_PIN SENSOR_J6P2_PIN  // GPIO32 -> Clipsall TX
+#define RS485_DE_PIN SENSOR_J3P1_PIN  // GPIO18 -> Clipsall DE, HIGH = transmit
+#define RS485_RX_PIN SENSOR_J3P2_PIN  // GPIO33 <- Clipsall RX
 
 #define NUM_STATUS_LEDS 9
 #define LED_BRIGHTNESS_MAX 128  // nine WS2812B near 270 mA worst case; the TPS2051 is 500 mA continuous
@@ -245,6 +251,19 @@ fs::LittleFSFS wwwFS;
 // Langley's web page and handlers (LangleyWifiManager, shared with Langley - not changed), plus Gloria's
 // own /GloriaServlet for the pump rule editor (2026-11-18). The handlers run on the web server task:
 // they only read copies and hand changes to loop() (see pumpWebSetRule()), never touch I2C or the pump.
+// OLED rotation: seconds each screen is shown. Set on the web page's cog panel (formName SetDisplay), kept in
+// Preferences "gloria"/"screenSec". A single byte, so the web task can write it and loop() read it directly.
+#define OLED_SCREEN_SECONDS_DEFAULT 4
+#define OLED_SCREEN_SECONDS_MIN 1
+#define OLED_SCREEN_SECONDS_MAX 60
+volatile uint8_t oledScreenSeconds = OLED_SCREEN_SECONDS_DEFAULT;
+
+String oledScreenSecondsSet(const String &value);  // below, with the OLED screens
+
+// RS485 sensors - see "RS485 sensors (Modbus RTU), plug and play" further down
+HardwareSerial rs485(2);
+ModbusSensorBus rs485Bus(rs485, RS485_RX_PIN, RS485_TX_PIN, RS485_DE_PIN);
+
 class GloriaWifiManager : public LangleyWifiManager {
 public:
   using LangleyWifiManager::LangleyWifiManager;
@@ -264,6 +283,14 @@ public:
         if (pumpDataProvider) pumpDataProvider(json);
         serializeJson(json, *response);
         request->send(response);
+      } else if (formName == "GetSensors") {
+        AsyncResponseStream *response = request->beginResponseStream("application/json");
+        JsonDocument json;
+        rs485Bus.toJson(json.to<JsonObject>());
+        serializeJson(json, *response);
+        request->send(response);
+      } else if (formName == "GetDisplay") {
+        request->send(200, "application/json", String("{\"screenSec\":") + oledScreenSeconds + "}");
       } else {
         request->send(400, "text/plain", "Unknown formName");
       }
@@ -274,6 +301,22 @@ public:
       String err = "Unknown formName";
       if (formName == "SetPumpRule" && pumpRuleSetter) err = pumpRuleSetter(param(request, "rule"), code);
       else if (formName == "ClearPumpFault" && pumpFaultClearer) err = pumpFaultClearer(code);
+      else if (formName == "SetDisplay") err = oledScreenSecondsSet(param(request, "screenSec"));
+      // RS485 sensors: none of these can drive the pump, so no authenticator code
+      else if (formName == "ScanSensors") { rs485Bus.requestScan(param(request, "full") == "1"); err = ""; }
+      else if (formName == "ForgetSensor") { rs485Bus.requestForget((uint8_t)param(request, "i").toInt()); err = ""; }
+      else if (formName == "SetSensorAutoAddress") { rs485Bus.setAutoAddress(param(request, "on") == "1"); err = ""; }
+      else if (formName == "SetSensorRole") {
+        int8_t role = modbusSensorRoleFromId(param(request, "role").c_str());
+        const char *e = role < 0 ? "Unknown role" : rs485Bus.requestSetRole((uint8_t)param(request, "i").toInt(), role);
+        err = e ? e : "";
+      } else if (formName == "SetSensorAddress") {  // reg / fn empty = the model's (0x07D0 / 06 without a driver)
+        String reg = param(request, "reg"), fn = param(request, "fn");
+        const char *e = rs485Bus.requestSetAddress((uint8_t)param(request, "i").toInt(), (uint8_t)param(request, "addr").toInt(),
+                                                   reg.length() ? (uint16_t)strtol(reg.c_str(), nullptr, 0) : MSB_NO_REGISTER,
+                                                   fn.length() ? (uint8_t)strtol(fn.c_str(), nullptr, 0) : 0);
+        err = e ? e : "";
+      }
       if (err.length()) request->send(400, "text/plain", err);
       else request->send(200, "text/plain", "ok");
     });
@@ -324,6 +367,7 @@ bool foundValentinoADC = false;
 bool foundOled = false;
 bool foundShieldSensorADC = false;
 bool foundShieldConfigADC = false;
+bool foundSw1Sense = false;  // U1 AIN3 (rev 1) or the config expander's GP5 (rev 2)
 uint8_t shieldConfigAddr = GLORIA_ADS_CONFIG_ADDR;
 bool shieldPowered = false;
 bool pumpRelayOn = false;     // GPIO17 level we drive; the relay only closes if SW1 is closed too
@@ -366,7 +410,7 @@ float avgRssi = 0;
 //      updateOperatingMode() can use them every cycle) ----
 double latitude = 0, longitude = 0, altitude = 0;
 uint8_t minimumEfficiencyForLed = 0;
-bool usingSolarPower = true;  // Gloria is always panel-powered (as Langley)
+bool usingSolarPower = true;  // config DIP switch 5 (decodeConfigSwitch()); true if U1 is not fitted
 String timezone = "";
 char sensor1name[16] = { 0 };
 char sensor2name[16] = { 0 };
@@ -557,7 +601,7 @@ void readSensorData() {
     Serial.print(" relay=");
     Serial.print(pumpRelayOn ? "ON" : "off");
     Serial.print(" SW1=");
-    Serial.print(foundShieldConfigADC ? (emergencyClosed ? "closed" : "OPEN") : "n/a");
+    Serial.print(foundSw1Sense ? (emergencyClosed ? "closed" : "OPEN") : "n/a");
     Serial.print(" overnightMah=");
     Serial.println(langleyData.overnightMah);
   }
@@ -596,12 +640,212 @@ bool i2cDevicePresent(uint8_t address) {
   return Wire.endTransmission() == 0;
 }
 
+// ---- Config DIP switch, read once at boot - the same scheme as Daffodil.ino ----
+// Switches 1-4 pick the function, switch 5 is usingSolarPower; a function is the same for both settings of
+// switch 5. Written 12345 (switch 1 first), so 00001 = switches 1-4 off, solar on. As an index:
+// bit 0 = switch 1 ... bit 4 = switch 5, so 00001 is index 16.
+//   0000x = GLORIA_FUN_FLOW_RAIN: flow meter on GPIO23, RS485 sensors (plug and play) on GPIO33/32/18
+//
+// Two ways to read it:
+//  - Rev 2: an MCP23008 at 0x20 (3V3, A0-A2 to GND). GP0-GP4 = switches 1-5 to GND, internal pull-ups,
+//    so ON reads 0. GP5 = SW1 sense (coil node through a divider to about 3.3 V, high = closed).
+//    GP6/GP7 spare. Read exactly - no table.
+//  - Rev 1: the resistor ladder on U1 AIN2. The reading is matched to the closest of 32 reference values:
+//    the table SweepConfig measured on this board (kept in Preferences "gloria"/"cswTable"), or else
+//    CSW_DEFAULT_TABLE below. CSW_DEFAULT_TABLE is Daffodil's battery-attached sweep (same ADS1115 gain 0,
+//    ladder pull-up on a 5 V rail) until a Gloria sweep replaces it; board 2 read about 8340 at 00000,
+//    which agrees with its 8326. Positions 01110x/11110x are estimated, and 01111/11111 cannot be told apart.
+#define GLORIA_FUN_FLOW_RAIN 1
+#define GLORIA_FUN_UNASSIGNED 0
+#define CSW_POSITIONS 32
+#define CSW_SAMPLES 8          // averaged, as Daffodil: a single read can land on the wrong position
+#define CSW_WEAK_MARGIN 150    // closest two table values nearer than this = an unreliable position
+#define CONFIG_EXPANDER_ADDR 0x20
+#define EXPANDER_SW1_BIT 5
+const int16_t CSW_DEFAULT_TABLE[CSW_POSITIONS] = {
+  // solar off: 0000 1000 0100 1100 0010 1010 0110 1110 0001 1001 0101 1101 0011 1011 0111 1111
+  8326, 8140, 7950, 7758, 7581, 7379, 7174, 6965, 6689, 6469, 6181, 6012, 5800, 5558, 5300, 5060,
+  // solar on
+  4806, 4541, 4271, 3993, 3737, 3445, 3147, 2841, 2437, 2111, 1804, 1433, 1116, 753, -3, -3
+};
+int16_t cswTable[CSW_POSITIONS];
+bool cswTableFromSweep = false;
+bool foundConfigExpander = false;
+uint8_t configPosition = 0;     // 0-31, see above
+int16_t configPositionMargin = 0;  // ladder only: how much closer the chosen position was than the next one
+uint8_t gloriaFunction = GLORIA_FUN_FLOW_RAIN;
+bool configSwitchRead = false;  // false = neither U1 nor the expander found, defaults used
+
+String configPositionText(uint8_t pos) {
+  char t[6];
+  for (int k = 0; k < 5; k++) t[k] = (pos >> k) & 1 ? '1' : '0';
+  t[5] = 0;
+  return String(t);
+}
+
+// MCP23008 registers: IODIR 0x00 (reset 0xFF = all inputs), GPPU 0x06, GPIO 0x09
+bool expanderWrite(uint8_t reg, uint8_t v) {
+  Wire.beginTransmission(CONFIG_EXPANDER_ADDR);
+  Wire.write(reg);
+  Wire.write(v);
+  return Wire.endTransmission() == 0;
+}
+
+int expanderRead(uint8_t reg) {
+  Wire.beginTransmission(CONFIG_EXPANDER_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return -1;
+  if (Wire.requestFrom((uint8_t)CONFIG_EXPANDER_ADDR, (uint8_t)1) != 1) return -1;
+  return Wire.read();
+}
+
+bool configExpanderBegin() {
+  if (!i2cDevicePresent(CONFIG_EXPANDER_ADDR)) return false;
+  if (expanderRead(0x00) != 0xFF) return false;  // IODIR: an MCP23008 left at reset has every pin an input
+  return expanderWrite(0x06, 0x1F);               // pull-ups on the five DIP inputs only (GP5 has its divider)
+}
+
+void cswTableLoad() {
+  Preferences p;
+  p.begin("gloria", true);
+  cswTableFromSweep = p.getBytes("cswTable", cswTable, sizeof(cswTable)) == sizeof(cswTable);
+  p.end();
+  if (!cswTableFromSweep) memcpy(cswTable, CSW_DEFAULT_TABLE, sizeof(cswTable));
+}
+
+int16_t readConfigLadderAveraged() {
+  int32_t sum = 0;
+  for (int i = 0; i < CSW_SAMPLES; i++) sum += shieldConfigADC->readADC(GLORIA_ADS_CH_CONFIG);
+  return (int16_t)(sum / CSW_SAMPLES);
+}
+
+void decodeConfigSwitch() {
+  configSwitchRead = true;
+  if (foundConfigExpander) {
+    int g = expanderRead(0x09);
+    if (g >= 0) configPosition = (uint8_t)(~g) & 0x1F;  // ON = closed to GND = 0
+    else configSwitchRead = false;
+  } else if (foundShieldConfigADC) {
+    cswTableLoad();
+    configLadderRaw = readConfigLadderAveraged();
+    int32_t best = INT32_MAX, second = INT32_MAX;
+    for (uint8_t i = 0; i < CSW_POSITIONS; i++) {
+      int32_t d = abs((int32_t)configLadderRaw - cswTable[i]);
+      if (d < best) { second = best; best = d; configPosition = i; }
+      else if (d < second) second = d;
+    }
+    configPositionMargin = (int16_t)min(second - best, (int32_t)INT16_MAX);
+  } else {
+    configSwitchRead = false;
+  }
+  if (!configSwitchRead) {
+    gloriaFunction = GLORIA_FUN_FLOW_RAIN;
+    usingSolarPower = true;
+    Serial.println("Config DIP: not readable (no U1, no expander) - flow meter + RS485 sensors, solar (defaults)");
+    return;
+  }
+  usingSolarPower = (configPosition >> 4) & 1;
+  gloriaFunction = (configPosition & 0x0F) == 0 ? GLORIA_FUN_FLOW_RAIN : GLORIA_FUN_UNASSIGNED;
+  if (foundConfigExpander) {
+    Serial.printf("Config DIP (expander) %s", configPositionText(configPosition).c_str());
+  } else {
+    Serial.printf("Config DIP raw %d -> %s (%s table, margin %d%s)", configLadderRaw, configPositionText(configPosition).c_str(),
+                  cswTableFromSweep ? "swept" : "default", configPositionMargin,
+                  configPositionMargin < CSW_WEAK_MARGIN ? " - WEAK, check the switch" : "");
+  }
+  Serial.printf(" -> %s, %s\n", gloriaFunction == GLORIA_FUN_FLOW_RAIN ? "flow meter + RS485 sensors" : "UNASSIGNED position (flow meter + RS485 sensors used)",
+                usingSolarPower ? "solar" : "not solar");
+}
+
+// ---- SweepConfig: measure the 32 ladder positions of this board (rev 1, U1 fitted) ----
+// SweepConfig starts at 00000 and asks for each position in turn; set the switches, then send Next.
+// SweepConfig#back redoes the previous one, SweepConfig#stop abandons it, SweepConfig#clear goes back to
+// CSW_DEFAULT_TABLE. At the end the table is saved (used from the next boot) and printed, ready to paste
+// into CSW_DEFAULT_TABLE. Sweep with the battery attached, as the unit will run.
+int8_t sweepIndex = -1;  // -1 = not sweeping
+int16_t sweepRaw[CSW_POSITIONS];
+
+void sweepPrompt() {
+  Serial.printf("SweepConfig %d/%d: set the switches to %s (12345, 1 = ON), then send Next\n", sweepIndex + 1, CSW_POSITIONS,
+                configPositionText(sweepIndex).c_str());
+}
+
+void sweepFinish() {
+  Serial.println("SweepConfig done. Position  raw   closest other (counts)");
+  int16_t weakest = INT16_MAX;
+  for (uint8_t i = 0; i < CSW_POSITIONS; i++) {
+    int16_t nearest = INT16_MAX;
+    uint8_t nearestPos = 0;
+    for (uint8_t j = 0; j < CSW_POSITIONS; j++) {
+      if (j == i) continue;
+      int16_t d = abs(sweepRaw[i] - sweepRaw[j]);
+      if (d < nearest) { nearest = d; nearestPos = j; }
+    }
+    if (nearest < weakest) weakest = nearest;
+    Serial.printf("  %s  %6d   %s %d%s\n", configPositionText(i).c_str(), sweepRaw[i], configPositionText(nearestPos).c_str(), nearest,
+                  nearest < CSW_WEAK_MARGIN ? "  <- too close to tell apart" : "");
+  }
+  Serial.println("const int16_t CSW_DEFAULT_TABLE[CSW_POSITIONS] = {");
+  for (uint8_t i = 0; i < CSW_POSITIONS; i++) Serial.printf("%s%d%s", i % 16 == 0 ? "  " : "", sweepRaw[i], i == CSW_POSITIONS - 1 ? "\n" : i % 16 == 15 ? ",\n" : ", ");
+  Serial.println("};");
+  Preferences p;
+  p.begin("gloria", false);
+  p.putBytes("cswTable", sweepRaw, sizeof(sweepRaw));
+  p.end();
+  memcpy(cswTable, sweepRaw, sizeof(cswTable));
+  cswTableFromSweep = true;
+  Serial.printf("Saved - used from the next boot. Narrowest gap %d counts.\n", weakest);
+  sweepIndex = -1;
+}
+
+void sweepCommand(const String &arg) {
+  if (arg.equalsIgnoreCase("clear")) {
+    Preferences p;
+    p.begin("gloria", false);
+    p.remove("cswTable");
+    p.end();
+    sweepIndex = -1;
+    Serial.println("SweepConfig: saved table removed - CSW_DEFAULT_TABLE from the next boot");
+    return;
+  }
+  if (arg.equalsIgnoreCase("stop")) {
+    sweepIndex = -1;
+    Serial.println("SweepConfig stopped, nothing saved");
+    return;
+  }
+  if (!foundShieldConfigADC) {
+    Serial.println("SweepConfig: U1 not found - nothing to sweep (an expander needs no table)");
+    return;
+  }
+  if (arg.equalsIgnoreCase("back")) {
+    if (sweepIndex > 0) sweepIndex--;
+    if (sweepIndex >= 0) sweepPrompt();
+    return;
+  }
+  sweepIndex = 0;
+  sweepPrompt();
+}
+
+void sweepNext() {
+  if (sweepIndex < 0) {
+    Serial.println("Next: no SweepConfig running");
+    return;
+  }
+  sweepRaw[sweepIndex] = readConfigLadderAveraged();
+  Serial.printf("  %s = %d\n", configPositionText(sweepIndex).c_str(), sweepRaw[sweepIndex]);
+  if (++sweepIndex >= CSW_POSITIONS) sweepFinish();
+  else sweepPrompt();
+}
+
 // U1 (config DIP + emergency sense) and U2 (sensor inputs), and the four digital inputs.
 void readGloriaShield() {
   if (foundShieldConfigADC) {
     coilNodeVolts = shieldConfigADC->toVoltage(shieldConfigADC->readADC(GLORIA_ADS_CH_EMERGENCY)) * EMERGENCY_DIVIDER_RATIO;
     emergencyClosed = coilNodeVolts > COIL_LIVE_MIN_VOLTS;
     configLadderRaw = shieldConfigADC->readADC(GLORIA_ADS_CH_CONFIG);
+  } else if (foundConfigExpander) {
+    int g = expanderRead(0x09);
+    if (g >= 0) emergencyClosed = (g >> EXPANDER_SW1_BIT) & 1;
   }
   if (foundShieldSensorADC) {
     for (uint8_t ch = 0; ch < 4; ch++) shieldSensorVolts[ch] = shieldSensorADC.toVoltage(shieldSensorADC.readADC(ch));
@@ -641,7 +885,7 @@ void pollGloriaInputs() {
 // ============================================================
 // Pump control - the user's rule for AUTO, START for MANUAL, and the protections. See GloriaPumpRule.h.
 // ============================================================
-#define FLOW_PIN SENSOR_J3P2_PIN  // flow meter on terminal J3 pin 2 (JP5 closed, JP8 open)
+#define FLOW_PIN SENSOR_J6P1_PIN  // flow meter on GPIO23, terminal J6 pin 1 (JP2 closed, JP4 open)
 volatile uint32_t flowPulses = 0;
 void IRAM_ATTR flowPulseISR() {
   flowPulses++;
@@ -954,6 +1198,18 @@ void updateFlow() {
   flowTotalLitres += d / (pumpRule.qfactor * 60.0f);
 }
 
+// ---- RS485 sensors (Modbus RTU), plug and play (2026-11-25) ----
+// ModbusSensorBus (DigitalStablesEsp32Lib, shared with Paula2) scans the bus, recognises the sensor models in
+// ModbusSensorDrivers.cpp (7-in-1 soil probe, Renke DO probe, ...), remembers them in Preferences "msbus" and
+// reads each every 10 s. A device it does not know shows as "unknown" with its first registers raw: add a
+// driver for it and update the firmware. Sensors of one model arrive on the same factory address, so the bus
+// moves each to its own address (10 up) when found - plug a second one in after the first shows up.
+// Non-blocking: rs485Bus.poll() runs every loop() pass. Serial: GetSensors, ScanSensors[#full],
+// ForgetSensor#<n>, SensorAutoAddress#on|off, SensorRole#<n>#<other|rain|soilref|soiltest>,
+// SensorAddress#<n>#<new address>[#<register>#<function>]. Web page: the S card (GloriaServlet GetSensors etc.).
+// The rain sensor (due early December) has no driver yet: it will show as unknown until its map is known.
+// (rs485 and rs485Bus are declared above GloriaWifiManager, which serves them to the web page)
+
 // START: clears a no-flow fault first; in MANUAL it then toggles the pump. Does nothing else in AUTO.
 void onStartPressed() {
   if (pumpDryRunFault) {
@@ -1035,7 +1291,7 @@ void pumpControl() {
 
   // No flow: only counted while the relay can actually close (SW1 closed, or U1 not fitted to say)
   if (pumpRelayOn) {
-    bool relayClosed = !foundShieldConfigADC || emergencyClosed;
+    bool relayClosed = !foundSw1Sense || emergencyClosed;
     if (!relayClosed || flowRateLpm > 0) {
       flowZeroSinceMs = millis();
     } else if (millis() - flowZeroSinceMs >= (uint32_t)pumpRule.dryRunSec * 1000UL) {
@@ -1089,7 +1345,7 @@ void fillPumpData(JsonDocument &json) {
   st["total"] = flowTotalLitres;
   st["stale"] = pumpDataStale;
   st["fault"] = pumpDryRunFault;
-  st["sw1"] = foundShieldConfigADC ? (emergencyClosed ? "closed" : "open") : "n/a";
+  st["sw1"] = foundSw1Sense ? (emergencyClosed ? "closed" : "open") : "n/a";
   st["applying"] = (bool)pumpRulePendingSet;
 
   portENTER_CRITICAL(&pumpRuleMux);
@@ -1181,7 +1437,7 @@ void printHeardDevices() {
 void printPumpStatus() {
   Serial.printf("mode %s  pump %s (%s)  flow %.2f L/min  total %.1f L  SW1 %s%s%s\n", autoMode() ? "AUTO" : "MANUAL",
                 pumpRelayOn ? "ON" : "off", pumpReasonText(pumpReason), flowRateLpm, flowTotalLitres,
-                foundShieldConfigADC ? (emergencyClosed ? "closed" : "OPEN") : "n/a", pumpDataStale ? "  DATA STALE" : "",
+                foundSw1Sense ? (emergencyClosed ? "closed" : "OPEN") : "n/a", pumpDataStale ? "  DATA STALE" : "",
                 pumpDryRunFault ? "  NO-FLOW FAULT" : "");
   const char *names[2] = { "start (all)", "stop (any)" };
   for (uint8_t list = 0; list < 2; list++) {
@@ -1205,9 +1461,8 @@ void printPumpStatus() {
 // - the latter doesn't need a forecast to exist or be fresh, same role as Daffodil's
 // panelCurrentSaysCloudy. If neither fires we assume FULL_MODE rather than guess.
 //
-// SLEEP/COMMA/CLOUDY/NO_LED all trigger real ESP32 deep sleep between cycles (see loop()'s
-// sendTimer block and goToSleep()) - only FULL_MODE stays continuously awake. The pump relay is
-// off while asleep (see goToSleep()); the pump logic will have to decide how that fits.
+// Langley deep-sleeps in SLEEP/COMMA/CLOUDY/NO_LED. Gloria only does in COMMA: the others keep it awake
+// with the LEDs and OLED off (awakeDark, 2026-11-25), so the RS485 sensors are read around the clock.
 void updateOperatingMode() {
   // currentTimerRecord is refreshed once per second at the top of loop()'s clockTicked
   // block (same as Daffodil.ino) - reused here rather than re-querying the RTC over I2C again.
@@ -1444,16 +1699,21 @@ LoRaRelay relay;
 #define RELAY_MIN_VOLTS_DEFAULT 12.4f
 #define RELAY_MIN_VOLTS_HYSTERESIS 0.1f  // back above min + this before it stays awake again
 float relayMinVolts = RELAY_MIN_VOLTS_DEFAULT;
-bool relayDark = false;      // awake only for the relay: LEDs and displays off
+bool relayDark = false;      // dark and awake while the relay is on (reported on the web page's R panel)
+// Gloria never duty-cycles (Ari, 2026-11-25): the RS485 rain sensor and the soil reference probe must be read
+// around the clock. Where Langley would deep-sleep (SLEEP / CLOUDY / NO_LED) Gloria stays awake with the
+// status LEDs blank and the OLED switched off (awakeDark). Only COMMA, a critically low battery, still sleeps.
+bool awakeDark = false;
 bool relayAwakeOk = false;   // battery above the limit (with hysteresis)
 
-// Every LED update goes through here: dark while awake only for the relay.
+// Every LED update goes through here: blank while awake and dark.
 void ledsShow() {
-  if (relayDark) FastLED.clear(true);
+  if (awakeDark) FastLED.clear(true);
   else FastLED.show();
 }
 
 // Battery high enough to stay awake for the relay - false when it can't be read (sleep, to be safe).
+// Unused since Gloria stopped sleeping outside COMMA (2026-11-25); kept so the relay code matches Langley's.
 bool relayCanKeepAwake() {
   if (!relay.on || !foundBatteryMonitor || langleyData.batteryVoltage <= 0) { relayAwakeOk = false; return false; }
   float limit = relayAwakeOk ? relayMinVolts : relayMinVolts + RELAY_MIN_VOLTS_HYSTERESIS;
@@ -1498,7 +1758,7 @@ void relayStatusJson(JsonObject r) {
   r["strongDbm"] = relay.strongDbm;
   r["minVolts"] = relayMinVolts;
   r["battery"] = langleyData.batteryVoltage;
-  r["keepingAwake"] = relayDark;  // awake only for the relay right now (LEDs/displays dark)
+  r["keepingAwake"] = relayDark;  // relaying while awake and dark (LEDs/OLED off)
   r["heard"] = relay.heard;
   r["sent"] = relay.sent;
   r["strong"] = relay.strong;
@@ -1928,13 +2188,6 @@ void centerText(String text, int y) {
   display.print(text);
 }
 
-String titleWithTime(String name) {
-  char t[6];
-  snprintf(t, sizeof(t), "%02d:%02d", currentTimerRecord.hour, currentTimerRecord.minute);
-  if (name.length() > 15) name = name.substring(0, 15);
-  return name + " " + t;
-}
-
 const char *operatingStatusText(float status) {
   switch ((int)status) {
     case OPERATING_STATUS_SLEEP: return "SLEEP";
@@ -1962,17 +2215,46 @@ void showSplash() {
   delay(2000);
 }
 
-void updateDisplays() {
-  if (relayDark || !foundOled || !shieldPowered) return;  // awake only for the relay: screen stays dark
-  char line[22];
-  display.clearDisplay();
-  centerText(titleWithTime(langleyData.devicename[0] ? String(langleyData.devicename) : String("Gloria")), 0);
+void oledScreenSecondsLoad() {
+  Preferences p;
+  p.begin("gloria", true);
+  uint8_t v = p.getUChar("screenSec", OLED_SCREEN_SECONDS_DEFAULT);
+  p.end();
+  oledScreenSeconds = constrain(v, OLED_SCREEN_SECONDS_MIN, OLED_SCREEN_SECONDS_MAX);
+}
+
+String oledScreenSecondsSet(const String &value) {
+  long v = value.toInt();
+  if (v < OLED_SCREEN_SECONDS_MIN || v > OLED_SCREEN_SECONDS_MAX) return "Screen seconds must be 1 to 60";
+  oledScreenSeconds = (uint8_t)v;
+  Preferences p;
+  p.begin("gloria", false);
+  p.putUChar("screenSec", (uint8_t)v);
+  p.end();
+  return "";
+}
+
+// Five screens, each shown oledScreenSeconds in turn: 1 pump relay, 2 sensors, 3 RS485 sensors, 4 power, 5 comms.
+// The header is the device name, the RTC time and the screen number; then six size-1 lines.
+#define OLED_SCREEN_COUNT 5  // seconds per screen: oledScreenSeconds (web cog panel, default 4)
+uint8_t oledScreen = 0;
+uint32_t oledScreenSinceMs = 0;
+
+static void oledHeader(uint8_t screen) {
+  char t[6], h[22];
+  snprintf(t, sizeof(t), "%02d:%02d", currentTimerRecord.hour, currentTimerRecord.minute);
+  // "NoData" is what getDeviceSensorConfig() gives before SetDeviceName / SetDeviceSensorConfig
+  String name = langleyData.devicename[0] && strcmp(langleyData.devicename, "NoData") != 0 ? String(langleyData.devicename)
+                                                                                         : String("Gloria");
+  if (name.length() > 11) name = name.substring(0, 11);
+  snprintf(h, sizeof(h), "%s %s %u/%u", name.c_str(), t, screen + 1, OLED_SCREEN_COUNT);
+  centerText(h, 0);
   display.setTextSize(1);
   display.setCursor(0, 10);
-  snprintf(line, sizeof(line), "Bat %5.2fV %5dmA", langleyData.batteryVoltage, (int)langleyData.batteryCurrentMa);
-  display.println(line);
-  snprintf(line, sizeof(line), "Sun %5.2fV %5dmA", langleyData.solarVoltage, (int)langleyData.solarCurrentMa);
-  display.println(line);
+}
+
+static void oledScreenPump() {
+  char line[22];
   snprintf(line, sizeof(line), "%-6s Pump %s", autoMode() ? "AUTO" : "MANUAL", pumpRelayOn ? "ON" : "off");
   display.println(line);
   if (pumpRelayOn) {
@@ -1984,9 +2266,158 @@ void updateDisplays() {
   display.println(line);
   snprintf(line, sizeof(line), "Flow %5.1fL/m %6.0fL", flowRateLpm, flowTotalLitres);
   display.println(line);
-  snprintf(line, sizeof(line), "%-6s LoRa %-2s SW1 %s", operatingStatusText(langleyData.operatingStatus), loraActive ? "ok" : "--",
-           foundShieldConfigADC ? (emergencyClosed ? "ok" : "X") : "-");
+  snprintf(line, sizeof(line), "SW1 %s", foundSw1Sense ? (emergencyClosed ? "closed" : "OPEN (stop)") : "not read");
   display.println(line);
+  if (pumpDryRunFault) display.println("NO FLOW: press START");
+  else if (pumpDataStale) display.println("Rule data stale");
+}
+
+static void oledScreenSensors() {
+  char line[22];
+  snprintf(line, sizeof(line), "Flow %5.1f L/min", flowRateLpm);
+  display.println(line);
+  snprintf(line, sizeof(line), "Total %8.1f L", flowTotalLitres);
+  display.println(line);
+  snprintf(line, sizeof(line), "RS485 %u sensor%s%s", rs485Bus.deviceCount(), rs485Bus.deviceCount() == 1 ? "" : "s",
+           rs485Bus.anyMissing() ? " !" : "");
+  display.println(line);
+  if (!isnan(langleyData.temperature)) {
+    snprintf(line, sizeof(line), "Board %5.1fC", langleyData.temperature);
+    display.println(line);
+  }
+  if (batteryThermistorPresent) {
+    snprintf(line, sizeof(line), "Battery %5.1fC", batteryThermistorC);
+    display.println(line);
+  }
+  snprintf(line, sizeof(line), "RTC cell %4.2fV", langleyData.rtcBatVolt);
+  display.println(line);
+}
+
+// RS485 sensors: per sensor a title line (role or model, "#10" = its Modbus address), then its values two per
+// row in two columns ("M  23.4%   T  25.4C"), or an unknown device's raw registers, or MISSING. Six lines below
+// the header: the 7-in-1 soil probe takes five (title + four rows of M T / pH EC / N P / K Salt).
+#define OLED_COL2_X 66
+static void oledValueCell(const ModbusSensorValue &v, float x, int16_t px) {
+  char cell[12], num[10];
+  if (isnan(x)) snprintf(num, sizeof(num), "--");
+  else snprintf(num, sizeof(num), "%.*f%s", v.decimals > 1 ? 1 : v.decimals, x, strlen(v.units) == 1 ? v.units : "");
+  snprintf(cell, sizeof(cell), "%-3s%6s", v.abbr ? v.abbr : v.id, num);
+  display.setCursor(px, display.getCursorY());
+  display.print(cell);
+}
+
+static void oledScreenRs485() {
+  static ModbusSensorDevice devs[MSB_MAX_DEVICES];
+  uint8_t n = rs485Bus.snapshot(devs);
+  char line[22];
+  uint8_t lines = 0;
+  if (n == 0) {
+    display.println("RS485: no sensors");
+    lines++;
+  }
+  for (uint8_t i = 0; i < n && lines < 6; i++) {
+    const ModbusSensorDevice &d = devs[i];
+    const char *id = d.role == MSB_ROLE_RAIN ? "Rain" : d.role == MSB_ROLE_SOIL_REF ? "Soil ref"
+                     : d.role == MSB_ROLE_SOIL_TEST ? "Soil test" : d.driver >= 0 ? MODBUS_SENSOR_DRIVERS[d.driver].name : "Unknown";
+    if (d.status != MSB_STATUS_OK) {
+      snprintf(line, sizeof(line), "%.12s #%u %s", id, d.address, d.status == MSB_STATUS_MISSING ? "MISSING" : "found");
+      display.println(line);
+      lines++;
+    } else if (d.driver >= 0) {
+      const ModbusSensorDriver &drv = MODBUS_SENSOR_DRIVERS[d.driver];
+      snprintf(line, sizeof(line), "%.17s #%u", id, d.address);
+      display.println(line);
+      lines++;
+      for (uint8_t v = 0; v < drv.valueCount && lines < 6; v += 2) {
+        oledValueCell(drv.values[v], d.values[v], 0);
+        if (v + 1 < drv.valueCount) oledValueCell(drv.values[v + 1], d.values[v + 1], OLED_COL2_X);
+        display.println();
+        lines++;
+      }
+    } else {  // unknown model: address, baud, first registers raw
+      int k = snprintf(line, sizeof(line), "?#%u %u:", d.address, (unsigned)(d.baud / 100));
+      for (uint8_t r = 0; r < d.rawCount && k < (int)sizeof(line); r++) k += snprintf(line + k, sizeof(line) - k, " %u", d.raw[r]);
+      display.println(line);
+      lines++;
+    }
+  }
+  if (rs485Bus.scanning() && lines < 6) {
+    snprintf(line, sizeof(line), "scanning %u%%", rs485Bus.scanProgress());
+    display.println(line);
+  }
+}
+
+static const char *chargerText() {
+  if (chargerState == CHARGER_NO_INPUT) return "no input";
+  if (chargerState == CHARGER_COMPLETE) return "complete";
+  if (chargerState == CHARGER_SUSPENDED) return "suspended";
+  if (chargerState == CHARGER_INVALID) return "fault";
+  if (chargerState != CHARGER_CHARGING) return "?";
+  switch (chargeStage) {
+    case STAGE_BULK: return "bulk";
+    case STAGE_ABSORPTION: return "absorb";
+    case STAGE_FLOAT: return "float";
+    default: return "charging";
+  }
+}
+
+static void oledScreenPower() {
+  char line[22];
+  display.println("Solar panel");
+  snprintf(line, sizeof(line), " %5.2f V  %6d mA", langleyData.solarVoltage, (int)langleyData.solarCurrentMa);
+  display.println(line);
+  display.println("Battery");
+  snprintf(line, sizeof(line), " %5.2f V  %6d mA", langleyData.batteryVoltage, (int)langleyData.batteryCurrentMa);
+  display.println(line);
+  snprintf(line, sizeof(line), "Chg %-9s %s", chargerText(), operatingStatusText(langleyData.operatingStatus));
+  display.println(line);
+  if (batteryPowerManager != nullptr && langleyData.batteryVoltage > 0) {
+    snprintf(line, sizeof(line), "SOC %3d%%  %s", (int)batteryPowerManager->stateOfCharge(langleyData.batteryVoltage),
+             usingSolarPower ? "solar" : "no solar");
+    display.println(line);
+  }
+}
+
+static void oledScreenComms() {
+  char line[22];
+  uint8_t wifi = wifiStatusCode();  // 0 off, 1 access point, 2 no internet, 3 internet
+  snprintf(line, sizeof(line), "WiFi %s", wifi == 1 ? "access point" : wifi == 2 ? "on, no internet" : wifi == 3 ? "internet" : "off");
+  display.println(line);
+  if (wifi != 0 && ipAddress.length()) display.println(" " + ipAddress);
+  else display.println("");
+  snprintf(line, sizeof(line), "LoRa %s  relay %s", loraActive ? "ok" : "FAIL", relay.on ? "on" : "off");
+  display.println(line);
+  if (loraRxAtMs != 0) {
+    uint32_t age = (millis() - loraRxAtMs) / 1000;
+    snprintf(line, sizeof(line), " last %lus %ddBm", (unsigned long)age, loraRxRssi);
+  } else {
+    snprintf(line, sizeof(line), " nothing heard yet");
+  }
+  display.println(line);
+  int heard = 0;
+  for (int i = 0; i < HEARD_MAX_DEVICES; i++)
+    if (heardDevices[i].used) heard++;
+  snprintf(line, sizeof(line), " devices %d  rly %lu", heard, (unsigned long)relay.sent);
+  display.println(line);
+  snprintf(line, sizeof(line), " weather %s", weatherIsFresh() ? "fresh" : "stale");
+  display.println(line);
+}
+
+void updateDisplays() {
+  if (awakeDark || !foundOled || !shieldPowered) return;  // awake and dark: the screen stays off
+  if (millis() - oledScreenSinceMs >= oledScreenSeconds * 1000UL) {
+    if (oledScreenSinceMs != 0) oledScreen = (oledScreen + 1) % OLED_SCREEN_COUNT;
+    oledScreenSinceMs = millis();
+  }
+  display.clearDisplay();
+  oledHeader(oledScreen);
+  switch (oledScreen) {
+    case 0: oledScreenPump(); break;
+    case 1: oledScreenSensors(); break;
+    case 2: oledScreenRs485(); break;
+    case 3: oledScreenPower(); break;
+    default: oledScreenComms(); break;
+  }
   display.display();
 }
 
@@ -2007,7 +2438,7 @@ void updateDisplays() {
 //   2 Annabelle: green = receiving Annabelle (a forecast under 31 min old), red = not
 //   3 RTC coin cell: green >= 2.7 V, orange >= 2.4 V, red below (or no reading)
 //   4 flow: blue while the flow meter counts
-//   5 rain: off until the RS485 rain sensor is fitted
+//   5 RS485 sensors: off = none found, green = all answering, red = one is missing
 //   6 off
 //   7 pump mode: green = AUTO, blue = MANUAL
 //   8 pump relay output: green = on
@@ -2048,7 +2479,7 @@ void updateStatusLed() {
     statusLeds[3] = CRGB::Green;
   }
   if (flowRateLpm > 0) statusLeds[4] = CRGB::Blue;
-  // LED 5: rain - the RS485 rain sensor is not fitted yet
+  if (rs485Bus.deviceCount()) statusLeds[5] = rs485Bus.anyMissing() ? CRGB::Red : CRGB::Green;
   statusLeds[7] = autoMode() ? CRGB::Green : CRGB::Blue;
   if (pumpRelayOn) statusLeds[8] = CRGB::Green;
   if (pumpDryRunFault) {
@@ -2202,6 +2633,8 @@ void fillPowerData(JsonDocument &json) {
   live["pumpRelay"] = pumpRelayOn;
   live["emergencyClosed"] = emergencyClosed;
   live["configRaw"] = configLadderRaw;
+  live["usingSolarPower"] = usingSolarPower;  // config DIP switch 5
+  live["function"] = gloriaFunction;
 
   VitalSignsRecord r;
   bool have;
@@ -2300,6 +2733,7 @@ uint8_t buildI2CStatusMask() {
   if (foundShieldSensorADC)   mask |= 0x08;
   if (foundBoardTempSensor)   mask |= 0x10;
   if (foundOled)              mask |= 0x20;
+  if (foundConfigExpander)    mask |= 0x40;  // rev 2 config DIP / SW1 expander
   return mask;
 }
 
@@ -2476,6 +2910,10 @@ void setup() {
   shieldConfigADC->setGain(0);
   if (debug) Serial.printf("Gloria U2 0x%02X %s, U1 0x%02X %s\n", GLORIA_ADS_SENSORS_ADDR, foundShieldSensorADC ? "OK" : "NOT FOUND",
                            shieldConfigAddr, foundShieldConfigADC ? "OK" : "NOT FOUND");
+  foundConfigExpander = configExpanderBegin();
+  foundSw1Sense = foundShieldConfigADC || foundConfigExpander;
+  if (debug) Serial.printf("Config expander 0x%02X %s\n", CONFIG_EXPANDER_ADDR, foundConfigExpander ? "OK" : "not fitted (rev 1 ladder)");
+  decodeConfigSwitch();  // function (switches 1-4) and usingSolarPower (switch 5)
 
   // ---- Valentino ADS1115 (RTC coin cell; also thermistor and charger STAT on AIN0/2/3) ----
   foundValentinoADC = valentinoADC.begin();
@@ -2493,8 +2931,13 @@ void setup() {
 
   // ---- Pump rule and flow meter ----
   pumpRuleLoad();
+  oledScreenSecondsLoad();
   if (debug) Serial.println("Pump rule: " + pumpRuleToJson(pumpRule));
+  // Only one function so far (0000x); an unassigned position still runs it, so the no-flow protection keeps its meter
   attachInterrupt(digitalPinToInterrupt(FLOW_PIN), flowPulseISR, FALLING);
+  // RS485 sensors on GPIO33/32/18. A deep-sleep wake reads the remembered sensors and scans later.
+  rs485Bus.debug = debug;
+  rs485Bus.begin(esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED);
   pollGloriaInputs();  // so autoMode() reads the switch from the start
   delay(SWITCH_DEBOUNCE_MS + 5);
   pollGloriaInputs();
@@ -2691,6 +3134,7 @@ void loop() {
   relayApplyWebRequest();        // the web page's Relay switch
 
   pollGloriaInputs();  // START and AUTO/MANUAL, debounced
+  rs485Bus.poll();     // RS485 sensors, non-blocking
 
   // Valentino PCB has no pull-up on RTC_CLK_OUT (GPIO34 is input-only, internal pull-up
   // silently ignored). Fall back to millis() so the 1Hz cadence works regardless.
@@ -2730,11 +3174,9 @@ void loop() {
     // The sleep decision runs every second (2026-11-11 - it used to wait for the send timer, which
     // was fine at 10 s but would keep a duty-cycling unit up for a whole minute at 60 s). From 10 s
     // after boot, so the first readings and operating mode are in.
-    // SLEEP/COMMA/CLOUDY/NO_LED all duty-cycle: wake, stay up for AWAKE_WINDOW_SECONDS, then
-    // goToSleep() - which sends the wake's packet with the freshest data and never returns - for a
-    // length picked by dutyCycleSeconds(). FULL_MODE keeps running, sending every
-    // loraSendIntervalSeconds. Awake only for the relay (relayDark), it sends its own packet every
-    // dutyCycleSeconds(), as often as it would have asleep.
+    // Only COMMA sleeps (goToSleep() never returns). SLEEP/CLOUDY/NO_LED stay awake and dark (awakeDark) and
+    // send every dutyCycleSeconds(), as often as Langley would from its wakes. FULL_MODE sends every
+    // loraSendIntervalSeconds.
     if (millis() >= 10000UL) {
       bool isComma = (langleyData.operatingStatus == OPERATING_STATUS_COMMA);
       bool isDutyCycleStatus = (isComma ||
@@ -2749,22 +3191,25 @@ void loop() {
       // battery (SLEEP, COMMA) still sleeps - pumpControl() has turned the pump off then.
       bool lowBattery = isComma || langleyData.operatingStatus == OPERATING_STATUS_SLEEP;
       if ((autoMode() || pumpRelayOn) && !lowBattery) isDutyCycleStatus = false;
-      // Relay on and the battery above relayMinVolts: stay awake to relay, dark (2026-11-11)
-      bool darkBefore = relayDark;
-      relayDark = false;
-      if (isDutyCycleStatus && !isComma && relayCanKeepAwake()) {
+      // Gloria never sleeps except in COMMA (2026-11-25, see awakeDark): where Langley would duty-cycle,
+      // stay awake with the LEDs and OLED off, sending every dutyCycleSeconds() as it would have asleep.
+      // Not shieldPower: the OLED is on the I2C bus, and unpowered it would drag SDA/SCL down.
+      bool darkBefore = awakeDark;
+      awakeDark = false;
+      if (isDutyCycleStatus && !isComma) {
         isDutyCycleStatus = false;
-        relayDark = true;
+        awakeDark = true;
       }
-      if (relayDark && !darkBefore) {
-        if (foundOled) {
-          display.clearDisplay();
-          display.display();
+      relayDark = awakeDark && relay.on;
+      if (awakeDark != darkBefore) {
+        if (foundOled && shieldPowered) {
+          if (awakeDark) display.clearDisplay(), display.display();
+          display.ssd1306_command(awakeDark ? SSD1306_DISPLAYOFF : SSD1306_DISPLAYON);
         }
-        FastLED.clear(true);
+        if (awakeDark) FastLED.clear(true);
       }
-      static uint32_t relayDarkSentMs = 0;
-      if (!relayDark) relayDarkSentMs = 0;
+      static uint32_t darkSentMs = 0;
+      if (!awakeDark) darkSentMs = 0;
 
       bool sendNow = false;
       if (isComma) {
@@ -2773,9 +3218,9 @@ void loop() {
         goToSleep();
       } else if (isDutyCycleStatus && awakeWindowElapsed) {
         goToSleep();
-      } else if (relayDark) {
-        if (relayDarkSentMs == 0 || millis() - relayDarkSentMs >= (uint32_t)dutyCycleSeconds() * 1000UL) {
-          relayDarkSentMs = millis();
+      } else if (awakeDark) {
+        if (darkSentMs == 0 || millis() - darkSentMs >= (uint32_t)dutyCycleSeconds() * 1000UL) {
+          darkSentMs = millis();
           sendNow = true;
         }
       } else if (sendTimer.status()) {
@@ -2840,8 +3285,42 @@ void loop() {
       pumpSet(on, on ? PUMP_ON_MANUAL : PUMP_IDLE);
       readGloriaShield();
       Serial.printf("Pump relay output %s, SW1 %s\n", pumpRelayOn ? "ON" : "off",
-                    foundShieldConfigADC ? (emergencyClosed ? "closed" : "OPEN - relay cannot close") : "not readable (U1 missing)");
+                    foundSw1Sense ? (emergencyClosed ? "closed" : "OPEN - relay cannot close") : "not readable (U1 missing)");
       Serial.println(F("Ok-PumpRelay"));
+    } else if (command.startsWith("SweepConfig")) {
+      sweepCommand(generalFunctions.getValue(command, '#', 1));
+    } else if (command.equalsIgnoreCase("Next")) {
+      sweepNext();
+    } else if (command.startsWith("GetSensors")) {
+      rs485Bus.printStatus(Serial);
+      Serial.println(F("Ok-GetSensors"));
+    } else if (command.startsWith("ScanSensors")) {
+      bool full = generalFunctions.getValue(command, '#', 1) == "full";
+      rs485Bus.requestScan(full);
+      Serial.println(full ? F("Ok-ScanSensors full scan of 1-247 started (about 2 min), see GetSensors")
+                          : F("Ok-ScanSensors quick scan started, see GetSensors"));
+    } else if (command.startsWith("ForgetSensor")) {
+      rs485Bus.requestForget((uint8_t)generalFunctions.getValue(command, '#', 1).toInt());
+      Serial.println(F("Ok-ForgetSensor (found again at the next scan if it is still plugged in)"));
+    } else if (command.startsWith("SensorRole")) {
+      String r = generalFunctions.getValue(command, '#', 2);
+      int8_t role = modbusSensorRoleFromId(r.c_str());
+      const char *e = role < 0 ? "role must be other, rain, soilref or soiltest"
+                               : rs485Bus.requestSetRole((uint8_t)generalFunctions.getValue(command, '#', 1).toInt(), role);
+      if (e) Serial.printf("Failure-SensorRole %s\n", e);
+      else Serial.printf("Ok-SensorRole %s\n", r.c_str());
+    } else if (command.startsWith("SensorAddress")) {
+      // SensorAddress#<n>#<new>[#<register>#<function>], register / function in decimal or 0x hex
+      String reg = generalFunctions.getValue(command, '#', 3), fn = generalFunctions.getValue(command, '#', 4);
+      const char *e = rs485Bus.requestSetAddress((uint8_t)generalFunctions.getValue(command, '#', 1).toInt(),
+                                                 (uint8_t)generalFunctions.getValue(command, '#', 2).toInt(),
+                                                 reg.length() ? (uint16_t)strtol(reg.c_str(), nullptr, 0) : MSB_NO_REGISTER,
+                                                 fn.length() ? (uint8_t)strtol(fn.c_str(), nullptr, 0) : 0);
+      if (e) Serial.printf("Failure-SensorAddress %s\n", e);
+      else Serial.println(F("Ok-SensorAddress started, see GetSensors for the result"));
+    } else if (command.startsWith("SensorAutoAddress")) {
+      rs485Bus.setAutoAddress(generalFunctions.getValue(command, '#', 1) != "off");
+      Serial.printf("Ok-SensorAutoAddress %s\n", rs485Bus.autoAddress ? "on" : "off");
     } else if (command.startsWith("GetGloriaShield")) {
       readGloriaShield();
       Serial.printf("relay %s  SW1 %s (coil %.2f V)  mode pin %s  START %s  config raw %d\n", pumpRelayOn ? "ON" : "off",
@@ -2849,11 +3328,15 @@ void loop() {
                     configLadderRaw);
       Serial.printf("analog J3.2 %.3f  J3.1 %.3f  J6.2 %.3f  J6.1 %.3f V   digital %u %u %u %u\n", shieldSensorVolts[0], shieldSensorVolts[1],
                     shieldSensorVolts[2], shieldSensorVolts[3], shieldDigital[0], shieldDigital[1], shieldDigital[2], shieldDigital[3]);
+      Serial.printf("config DIP %s (%s) at boot, %s, %s\n", configPositionText(configPosition).c_str(),
+                    foundConfigExpander ? "expander" : foundShieldConfigADC ? (cswTableFromSweep ? "ladder, swept table" : "ladder, default table") : "not read",
+                    gloriaFunction == GLORIA_FUN_FLOW_RAIN ? "flow meter + RS485 sensors" : "unassigned", usingSolarPower ? "solar" : "not solar");
       Serial.println(F("Ok-GetGloriaShield"));
     } else if (command.startsWith("Ping")) {
       Serial.println(F("Ok-Ping"));
     } else if (command.startsWith("debug")) {
       debug = (generalFunctions.getValue(command, '#', 1).toInt() > 0);
+      rs485Bus.debug = debug;
       Serial.println("Ok-debug");
       Serial.flush();
     } else if (command.startsWith("goToSleep")) {

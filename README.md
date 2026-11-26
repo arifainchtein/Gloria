@@ -19,6 +19,9 @@ The Gloria firmware (`Gloria.ino`, in this folder - the factory builds the repo 
   - With either pair, GPIO17 high = relay on = pump allowed to run. A broken cable to the controller reads as "open", so with an NC-type controller like the Sunpump it lets the pump run.
 - Four sensor channels on terminals J3 and J6. Each has a level-shifted digital input and a jumper-selected analog input through ADS1115 U2
 - Config DIP switch and emergency-switch sense through ADS1115 U1
+  - DIP scheme, as Daffodil: switches 1-4 pick the function, switch 5 = `usingSolarPower`. Written 12345, so `00001` = solar on. `0000x` = flow meter (GPIO23) + RS485 rain sensor (TX 32, DE 18, RX 33). Read once at boot.
+  - Rev 1 reads the resistor ladder (U1 AIN2) and picks the closest of 32 reference values. To measure this board's values, send `SweepConfig`, set each position it asks for and send `Next` (`SweepConfig#back` redoes one, `#stop` abandons, `#clear` deletes the saved table). The table is saved on the unit and printed ready to paste into `CSW_DEFAULT_TABLE`. Sweep with the battery attached.
+  - Rev 2 plan: replace the ladder with an MCP23008 at 0x20 (3V3, A0-A2 to GND). GP0-GP4 = switches 1-5 to GND (internal pull-ups, no resistors), GP5 = SW1 sense (coil node through a divider to about 3.3 V), GP6/GP7 spare. The firmware uses it when it answers at 0x20, and then U1 is not needed.
 - START button S2 and AUTO/MANUAL slide switch SW2
 - TPS2051 load switch (U4) that turns the OLED and LED rail (`V50_SW`) on and off from GPIO19. The sensor side stays on `V50`
 
@@ -82,6 +85,27 @@ Terminal J7 supplies the sensors: pin 1 is `V50` (always on), pin 2 is GND. J3 a
 ### 1-wire probe on GPIO23
 
 A DS18B20 can use J6 pin 1: close JP2, leave JP4 open, take the probe's VCC and GND from J7. R8 (10k to `V50`) is the pull-up. `TestGloria` has a `OneWire` command that scans and reads it. Not tested on hardware yet.
+
+## RS485 sensors (plug and play)
+
+Wiring: J3 pin 2 / GPIO33 (JP5) <- Clipsall RX, J6 pin 2 / GPIO32 (JP1) -> Clipsall TX, J3 pin 1 / GPIO18 (JP6) -> Clipsall DE. Leave JP2 open: J6 pin 1 / GPIO23 is the flow meter. Sensor A/B go to the Clipsall's J4. Power the sensors as their label says (the soil probe runs on 3.3-24 V).
+
+**Clipsall RS485 board: bridge R2.** Its RX output goes through a divider (R2 10k RO to RX, R3 20k RX to GND) meant for a 3.3 V pin wired straight to it. On Gloria that line meets the level shifter's 10k pull-up to `V50` (R4 on Q6), so RX only falls to about 2.4 V and GPIO33 never sees a low. Measured 2026-11-26 with A at GND and B at V50: RO 7 mV, RX 2.4 V. The symptom is `own echo on 0 of N requests` with 0 garbled replies. Short R2 so RX follows RO (0-5 V is fine on the shifter's terminal side). DE has a milder version of the same conflict: the Clipsall's R1 10k pull-down against the shield's 10k pull-up gives about 2.5 V high, above the MAX485's 2.0 V minimum. Remove R1 if DE proves marginal.
+
+Gloria finds RS485 sensors by itself (`ModbusSensorBus` in DigitalStablesEsp32Lib, shared with Paula2):
+
+- A quick scan checks Modbus addresses 1-12 at 9600 and 4800 baud. It runs at power-on and then every minute while awake. A full scan checks 1-247 and takes about 2 minutes.
+- Each device that answers is checked against the known models in `ModbusSensorDrivers.cpp`. So far these are the 7-in-1 soil probe and the Renke DO probe. A device matches when its values are plausible and its address register reads back its own address.
+- Found sensors are kept in Preferences `msbus` and read every 10 s. A wake from deep sleep reads them straight away and scans later.
+- When the bus finds a known sensor on its factory address (the soil probe is on 2), it moves it to address 10 or higher. Plug in the next sensor of the same model after the first one shows up. You can turn this off on the S card.
+- A device that answers but matches no driver shows as **unknown**, with registers 0-7 raw. Change what it measures, watch which register moves, then add a driver for it to the library and update the firmware. The rain sensor will show up this way until its map is known.
+- Each sensor can be given a role on the S card: Rain, Soil reference (the buried rain-only probe), Soil test, or Other. The role is saved with the sensor and survives power-off. The OLED shows it as the line prefix (Rain#11, Ref#10, Test#12), and the firmware can ask for "the rain sensor" whatever model it is (`valueByRole`).
+- **Change address** on the S card moves a sensor to a new address by hand. Use it for models with no driver yet, which auto-address leaves alone. First it checks that nothing answers on the new address. Then it writes the address register (for a known model, the model's own register; otherwise 0x07D0 with function 06 by default, which you can change) and checks the sensor answers on the new address. Some sensors only take the new address after a power cycle. If so, power the sensor off and on, press Scan now, and Forget the old entry. The rain sensor and the moisture/temperature probe may both come on address 1, so move the first one before plugging in the second.
+- Shown on OLED screen 3, LED 5 (off = none, green = all answering, red = one missing) and the **S** card on the web page.
+
+Serial commands: `GetSensors`, `ScanSensors` (or `ScanSensors#full`), `ForgetSensor#<n>`, `SensorAutoAddress#on` / `#off`, `SensorRole#<n>#<other|rain|soilref|soiltest>`, `SensorAddress#<n>#<new>[#<register>#<function>]` (for example `SensorAddress#0#11#0x07D0#6`).
+
+To add a sensor model, add its value list, decode function and one line to `MODBUS_SENSOR_DRIVERS` in `ModbusSensorDrivers.cpp`. Never rename an existing driver id, because found sensors are remembered by it.
 
 ## Status
 
