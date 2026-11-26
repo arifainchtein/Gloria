@@ -98,7 +98,7 @@
 // ============================================================
 // Firmware version, shown on the OLED splash at boot and printed on serial. Matches the factory's release number
 // (Release v<N> commits, GitHub release <N>): bump it before each export. v5 was the last release before this was added.
-#define FIRMWARE_VERSION 8
+#define FIRMWARE_VERSION 9
 
 #define LED_DATA_PIN 16        // WS2812B chain data through R9 330
 #define PUMP_RELAY_PIN 17      // Q3 gate; HIGH = relay on = pump allowed to run (NC opens). Only closes if SW1 is closed
@@ -1398,11 +1398,23 @@ void pumpControl() {
 // (getTimeForCodeGeneration: the RTC wall clock counted as UTC, an hour ahead of the epoch on 2026-11-26), only for the codes
 // devices put in their packets: 2026-11-27 every phone code was rejected at once because this used the code time.
 // generateCodeAt() does not touch the code history loop() uses (checkCode() does).
+// A code that passed is accepted again for WEB_CODE_KEEP_MS (Ari, 2026-11-27: save the rule, then clear the fault,
+// without a new code) - the page resends it by itself. Same idea as Annabelle's verifyLastAcceptedCode.
+#define WEB_CODE_KEEP_MS (10UL * 60UL * 1000UL)
+long webCodeKept = 0;
+uint32_t webCodeKeptAtMs = 0;
+
 bool webCodeOk(long code) {
   if (code <= 0) return false;
+  if (code == webCodeKept && millis() - webCodeKeptAtMs < WEB_CODE_KEEP_MS) return true;
   long t = timeManager.getCurrentTimeInSeconds(currentTimerRecord);
-  for (int d = -30; d <= 30; d += 30)
-    if (secretManager.generateCodeAt(t + d) == code) return true;
+  for (int d = -30; d <= 30; d += 30) {
+    if (secretManager.generateCodeAt(t + d) == code) {
+      webCodeKept = code;
+      webCodeKeptAtMs = millis();
+      return true;
+    }
+  }
   // Rejected: say on serial whether the code is this secret's at another time - a clock offset - or matches nowhere
   // within +-14 h - a different secret in the authenticator app. Prints only the offset, never a code.
   long found = LONG_MIN;

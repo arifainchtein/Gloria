@@ -11,6 +11,7 @@ $(document).ready(function() {
     loadPumpData(showPumpCard);
     loadSensors(showSensorsIcon);
     setInterval(function() {
+        showKeptCode();  // the minutes left on a kept authenticator code
         if ($('#wifi-configure').hasClass('d-none') && $('#system-info').hasClass('d-none') && $('#power-info').hasClass('d-none') && $('#relay-info').hasClass('d-none') && $('#pump-info').hasClass('d-none') && $('#sensors-info').hasClass('d-none')) {
             refreshData(true);
             loadPumpData(showPumpCard);
@@ -878,10 +879,36 @@ function pumpMessage(text, ok) {
     $('#pump-message').text(text).css('color', ok ? '#2e7d32' : '#c62828');
 }
 
+// An accepted code is kept for 10 minutes (Ari, 2026-11-27): the page sends it again by itself, and Gloria accepts
+// the same code for 10 minutes after it first checked it (webCodeOk). Only in this page's memory: a reload forgets it.
+var CODE_KEEP_MS = 10 * 60 * 1000;
+var keptCode = null, keptCodeAt = 0;
+
+function codeKept() { return keptCode && Date.now() - keptCodeAt < CODE_KEEP_MS ? keptCode : null; }
+
+function codeAccepted(code) {
+    if (code !== keptCode) { keptCode = code; keptCodeAt = Date.now(); }  // the 10 minutes run from the first use
+    $('#pump-code').val('');
+    showKeptCode();
+}
+
+function showKeptCode() {
+    var kept = codeKept();
+    var left = kept ? Math.ceil((CODE_KEEP_MS - (Date.now() - keptCodeAt)) / 60000) : 0;
+    $('#pump-code').attr('placeholder', kept ? 'code kept for ' + left + ' more min' : '');
+}
+
 function pumpCode() {
     var code = $('#pump-code').val().trim();
+    if (!code && codeKept()) return codeKept();
     if (!/^\d{6,8}$/.test(code)) { pumpMessage('Enter the authenticator code (6 digits)', false); return null; }
     return code;
+}
+
+function codeRejected(e) {
+    var msg = e.responseText || '';
+    if (/authenticator code/i.test(msg) && codeKept()) { keptCode = null; showKeptCode(); }  // expired on Gloria: ask again
+    return msg;
 }
 
 function pumpSave() {
@@ -908,12 +935,12 @@ function pumpSave() {
     $.ajax({
         type: 'POST', url: '/GloriaServlet', data: {formName: 'SetPumpRule', rule: JSON.stringify(rule), code: code},
         success: function() {
-            $('#pump-code').val('');
+            codeAccepted(code);
             pumpMessage('Saved', true);
             // applied on Gloria's next loop pass - read it back
             setTimeout(function() { loadPumpData(function() { pumpEdit = JSON.parse(JSON.stringify(pumpData.rule)); pumpDrawRows('start'); pumpDrawRows('stop'); pumpEditorRefresh(); }); }, 1500);
         },
-        error: function(e) { pumpMessage(e.responseText || 'Not saved', false); }
+        error: function(e) { pumpMessage(codeRejected(e) || 'Not saved', false); }
     });
 }
 
@@ -922,8 +949,8 @@ function pumpClearFault() {
     if (!code) return;
     $.ajax({
         type: 'POST', url: '/GloriaServlet', data: {formName: 'ClearPumpFault', code: code},
-        success: function() { $('#pump-code').val(''); pumpMessage('Fault cleared', true); setTimeout(function() { loadPumpData(pumpEditorRefresh); }, 1500); },
-        error: function(e) { pumpMessage(e.responseText || 'Not cleared', false); }
+        success: function() { codeAccepted(code); pumpMessage('Fault cleared', true); setTimeout(function() { loadPumpData(pumpEditorRefresh); }, 1500); },
+        error: function(e) { pumpMessage(codeRejected(e) || 'Not cleared', false); }
     });
 }
 
