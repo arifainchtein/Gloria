@@ -370,13 +370,14 @@ bool foundOled = false;
 bool foundShieldSensorADC = false;
 bool foundShieldConfigADC = false;
 bool foundSw1Sense = false;  // U1 AIN3 (rev 1) or the config expander's GP5 (rev 2)
+bool pumpFaultBlinkOn = true;  // LED 8 flash phase while the no-flow fault is latched
 uint8_t shieldConfigAddr = GLORIA_ADS_CONFIG_ADDR;
 bool shieldPowered = false;
 bool pumpRelayOn = false;     // GPIO17 level we drive; the relay only closes if SW1 is closed too
 bool startPressed = false;    // debounced in pollGloriaInputs()
 bool modeSwitchLow = false;   // SW2 pin LOW; which position is AUTO is decided with the case
 float coilNodeVolts = NAN;    // relay coil supply after SW1: about 5 V = SW1 closed
-bool emergencyClosed = false; // SW1 closed (normal); false = emergency position, relay cannot close
+bool emergencyClosed = false; // SW1 closed (normal); false = main switch off, relay cannot close
 int16_t configLadderRaw = 0;  // config DIP ladder, U1 AIN2 - table of positions still to be measured
 float shieldSensorVolts[4] = { NAN, NAN, NAN, NAN };  // U2 AIN0-3
 uint8_t shieldDigital[4] = { 0, 0, 0, 0 };            // GPIO 33, 18, 32, 23
@@ -838,6 +839,9 @@ void sweepNext() {
   if (++sweepIndex >= CSW_POSITIONS) sweepFinish();
   else sweepPrompt();
 }
+
+// The main switch SW1 is known to be off. False when it cannot be read (U1 / expander missing): the pump may run.
+bool mainSwitchOff() { return foundSw1Sense && !emergencyClosed; }
 
 // U1 (config DIP + emergency sense) and U2 (sensor inputs), and the four digital inputs.
 void readGloriaShield() {
@@ -2268,7 +2272,7 @@ static void oledScreenPump() {
   display.println(line);
   snprintf(line, sizeof(line), "Flow %5.1fL/m %6.0fL", flowRateLpm, flowTotalLitres);
   display.println(line);
-  snprintf(line, sizeof(line), "SW1 %s", foundSw1Sense ? (emergencyClosed ? "closed" : "OPEN (stop)") : "not read");
+  snprintf(line, sizeof(line), "Main sw %s", foundSw1Sense ? (emergencyClosed ? "on" : "OFF") : "not read");
   display.println(line);
   if (pumpDryRunFault) display.println("NO FLOW: press START");
   else if (pumpDataStale) display.println("Rule data stale");
@@ -2443,9 +2447,11 @@ void updateDisplays() {
 //   5 RS485 sensors: off = none found, green = all answering, red = one is missing
 //   6 off
 //   7 pump mode: green = AUTO, blue = MANUAL
-//   8 pump relay output: green = on
+//   8 pump (Ari, 2026-11-27): red = main switch SW1 off (pump will not run), yellow = switch on but the
+//     pump is not running, green = running, red flashing = stopped for no flow (blinkPumpFaultLed())
 //   all yellow: AUTO could run but a device the rule uses is stale - pump off
-//   4-8 red: pump stopped for no flow - press START to clear
+//   4-7 red and 8 flashing red: pump stopped for no flow - press START to clear
+// deviceviews-detail.js (gloriaLedRow) shows the same colours on the Gloria card - keep the two in step.
 void updateStatusLed() {
   // COMMA / NO_LED: battery protection takes priority over status indication - LEDs off (as Langley).
   if (langleyData.operatingStatus == OPERATING_STATUS_COMMA || langleyData.operatingStatus == OPERATING_STATUS_NO_LED) {
@@ -2483,10 +2489,24 @@ void updateStatusLed() {
   if (flowRateLpm > 0) statusLeds[4] = CRGB::Blue;
   if (rs485Bus.deviceCount()) statusLeds[5] = rs485Bus.anyMissing() ? CRGB::Red : CRGB::Green;
   statusLeds[7] = autoMode() ? CRGB::Green : CRGB::Blue;
-  if (pumpRelayOn) statusLeds[8] = CRGB::Green;
+  statusLeds[8] = mainSwitchOff() ? CRGB::Red : pumpRelayOn ? CRGB::Green : CRGB(255, 200, 0);
   if (pumpDryRunFault) {
-    for (int i = 4; i <= 8; i++) statusLeds[i] = CRGB::Red;
+    for (int i = 4; i <= 7; i++) statusLeds[i] = CRGB::Red;
+    statusLeds[8] = pumpFaultBlinkOn ? CRGB::Red : CRGB::Black;
   }
+  ledsShow();
+}
+
+// LED 8 flashes red (500 ms on, 500 ms off) while the no-flow fault is latched. Called every loop(); leaves the
+// LEDs alone when updateStatusLed() keeps them off or all yellow.
+void blinkPumpFaultLed() {
+  static uint32_t lastToggleMs = 0;
+  if (!pumpDryRunFault || millis() - lastToggleMs < 500) return;
+  lastToggleMs = millis();
+  pumpFaultBlinkOn = !pumpFaultBlinkOn;
+  uint8_t op = langleyData.operatingStatus;
+  if (op == OPERATING_STATUS_COMMA || op == OPERATING_STATUS_NO_LED || op == OPERATING_STATUS_CLOUDY || pumpDataStale) return;
+  statusLeds[8] = pumpFaultBlinkOn ? CRGB::Red : CRGB::Black;
   ledsShow();
 }
 
@@ -2532,7 +2552,7 @@ GloriaData buildGloriaData() {
   g.pumpOn = pumpRelayOn ? 1 : 0;
   g.autoMode = autoMode() ? 1 : 0;
   g.pumpFault = pumpDryRunFault ? 1 : 0;
-  g.emergencyOpen = emergencyClosed ? 0 : 1;
+  g.emergencyOpen = mainSwitchOff() ? 1 : 0;  // 0 when SW1 cannot be read, as the pump control assumes
   g.pumpReason = (uint8_t)pumpReason;
   g.flowRateLpm = flowRateLpm;
   g.flowTotalLitres = flowTotalLitres;
@@ -3262,6 +3282,8 @@ void loop() {
   // silently ignored). Fall back to millis() so the 1Hz cadence works regardless.
   static unsigned long lastTickMs = 0;
   unsigned long nowMs = millis();
+  blinkPumpFaultLed();  // LED 8 flashes at 500 ms, faster than the per-second block below
+
   if (clockTicked || (nowMs - lastTickMs >= 1000)) {
     lastTickMs = nowMs;
 

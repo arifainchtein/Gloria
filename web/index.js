@@ -506,7 +506,7 @@ function showPowerInfo(d){
     html += pwRow('Battery temperature', live.batteryTempC !== undefined ? live.batteryTempC.toFixed(1) + ' &deg;C' : 'no thermistor');
     html += pwRow('Mode', OPERATING_MODES[live.operatingStatus] || ('Mode ' + live.operatingStatus));
     html += pwRow('Pump relay output', live.pumpRelay ? 'on' : 'off');
-    html += pwRow('Emergency switch SW1', live.emergencyClosed ? 'closed' : 'open');
+    html += pwRow('Main switch SW1', live.emergencyClosed ? 'on' : 'OFF');
     html += pwRow('Awake for', pwDuration(d.uptimeSec));
     $('#pw-sensors').html(html);
 
@@ -689,7 +689,7 @@ function showPumpCard() {
     $('#gloria-pump-mode').text(st.auto ? 'AUTO' : 'MANUAL');
     var detail = st.fault ? 'stopped: no flow - press START or clear it in the rule (P)'
         : st.stale ? 'data stale - the rule cannot be worked out' : st.reason;
-    if (st.sw1 === 'open') detail += ' · emergency switch OPEN';
+    if (st.sw1 === 'open') detail += ' · main switch OFF';
     $('#gloria-pump-detail').text(detail);
     show('gloria-pump');
     $('#gloria-flow-value').text(fixed(st.flow, 1));
@@ -725,7 +725,7 @@ function pumpEditorRefresh() {
     status.append($('<b>').text(pumpStatusText(st)));
     if (st.stale) status.append($('<div>').css('color', '#9a7400').text('Data stale: a device the rule uses is not heard - pump off'));
     if (st.fault) status.append($('<div>').css('color', '#c62828').text('Stopped: the pump ran with no flow. Clear the fault here or press START.'));
-    if (st.sw1 === 'open') status.append($('<div>').css('color', '#c62828').text('Emergency switch SW1 is open - the relay cannot close'));
+    if (st.sw1 === 'open') status.append($('<div>').css('color', '#c62828').text('Main switch is OFF, pump will not run'));
     status.append($('<div>').text('Flow ' + fixed(st.flow, 1) + ' L/min · ' + fixed(st.total, 0) + ' L since start-up'));
     $('#pump-clear-fault').toggleClass('d-none', !st.fault);
     ['start', 'stop'].forEach(function(list) {

@@ -86,6 +86,24 @@ Terminal J7 supplies the sensors: pin 1 is `V50` (always on), pin 2 is GND. J3 a
 
 A DS18B20 can use J6 pin 1: close JP2, leave JP4 open, take the probe's VCC and GND from J7. R8 (10k to `V50`) is the pull-up. `TestGloria` has a `OneWire` command that scans and reads it. Not tested on hardware yet.
 
+## Status LEDs
+
+The nine LEDs sit in groups of 4, 4 and 1. In the firmware (`updateStatusLed()`) they are numbered 0-8. The Gloria card on deviceviews shows the same row, worked out from the latest reading (`gloriaLedRow` in `deviceviews-detail.js`). Keep the two in step.
+
+| LED | Shows | Colours |
+|---|---|---|
+| 1 | WiFi | green = own access point, blue = router with internet, orange = router without internet, off = WiFi off |
+| 2 | LoRa | green = active, blue = relay mode, red = LoRa failed |
+| 3 | Annabelle | green = forecast heard in the last 31 min, red = not |
+| 4 | RTC coin cell | green >= 2.7 V, orange >= 2.4 V, red below or no reading |
+| 5 | Flow | blue while the flow meter counts |
+| 6 | RS485 sensors | off = none, green = all answering, red = one missing |
+| 7 | (not used) | |
+| 8 | Pump mode | green = AUTO, blue = MANUAL |
+| 9 | Pump | red = main switch SW1 OFF (pump will not run), yellow = switch on but pump not running, green = running, flashing red = stopped for no flow |
+
+All nine yellow: AUTO could run, but a device the pump rule uses is not heard, so the pump is off. LEDs 5-8 red and LED 9 flashing red: the pump ran with no flow and was stopped. Press START or clear the fault on the web page. The LEDs are off at night and on a low battery, and they flash on and off while CLOUDY.
+
 ## RS485 sensors (plug and play)
 
 Wiring: J3 pin 2 / GPIO33 (JP5) <- Clipsall RX, J6 pin 2 / GPIO32 (JP1) -> Clipsall TX, J3 pin 1 / GPIO18 (JP6) -> Clipsall DE. Leave JP2 open: J6 pin 1 / GPIO23 is the flow meter. Sensor A/B go to the Clipsall's J4. Power the sensors as their label says (the soil probe runs on 3.3-24 V).
