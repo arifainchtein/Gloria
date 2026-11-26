@@ -96,6 +96,10 @@
 // Pin definitions - Gloria shield
 // (wired through Valentino's J3/J4 expansion headers)
 // ============================================================
+// Firmware version, shown on the OLED splash at boot and printed on serial. Matches the factory's release number
+// (Release v<N> commits, GitHub release <N>): bump it before each export. v5 was the last release before this was added.
+#define FIRMWARE_VERSION 6
+
 #define LED_DATA_PIN 16        // WS2812B chain data through R9 330
 #define PUMP_RELAY_PIN 17      // Q3 gate; HIGH = relay on = pump allowed to run (NC opens). Only closes if SW1 is closed
 #define START_PIN 27           // S2 START, R11 47k pull-up, press = LOW
@@ -842,6 +846,76 @@ void sweepNext() {
   Serial.printf("  %s = %d\n", configPositionText(sweepIndex).c_str(), sweepRaw[sweepIndex]);
   if (++sweepIndex >= CSW_POSITIONS) sweepFinish();
   else sweepPrompt();
+}
+
+// I2CScan (serial, 2026-11-27): which addresses answer, named, and whether SDA / SCL idle high - for finding U1 / U2
+// without a meter. Then tries U1 and U2 again; if they answer now, SW1 sense and the analog inputs come back without
+// a reboot.
+const char *i2cDeviceName(uint8_t a) {
+  switch (a) {
+    case 0x18: return "MCP9808 board temperature (Valentino)";
+    case 0x20: return "config expander MCP23008 (Gloria rev 2)";
+    case 0x3C: return "OLED";
+    case 0x3D: return "OLED (DC high)";
+    case 0x40: return "INA219 solar (Valentino)";
+    case 0x41: return "INA219 battery (Valentino)";
+    case 0x48: return "ADS1115 Valentino (coin cell, thermistor, charger)";
+    case 0x49: return "ADS1115 U2 Gloria sensor inputs";
+    case 0x4A: return "ADS1115 U1 Gloria config DIP + SW1 (ADDR to SDA)";
+    case 0x4B: return "ADS1115 U1 Gloria (ADDR to SCL)";
+    case 0x51: return "PCF8563 RTC (Valentino)";
+    default: return "unknown";
+  }
+}
+
+void i2cScan() {
+  // idle levels: both lines have pull-ups, so a low one means a device holds the bus or the pull-up is missing
+  int sda = gpio_get_level((gpio_num_t)SDA_PIN), scl = gpio_get_level((gpio_num_t)SCL_PIN);
+  Serial.printf("I2C idle: SDA %s  SCL %s  (clock %lu Hz)\n", sda ? "high" : "LOW (stuck?)", scl ? "high" : "LOW (stuck?)",
+                (unsigned long)Wire.getClock());
+  uint8_t found = 0;
+  for (uint8_t a = 0x08; a < 0x78; a++) {
+    Wire.beginTransmission(a);
+    uint8_t err = Wire.endTransmission();
+    if (err == 0) {
+      Serial.printf("  0x%02X  %s\n", a, i2cDeviceName(a));
+      found++;
+    } else if (err != 2) {  // 2 = no answer to the address; anything else is a bus error worth seeing
+      Serial.printf("  0x%02X  bus error %u\n", a, err);
+    }
+  }
+  Serial.printf("%u device(s). Expected on Gloria rev 1: 0x18 0x3C 0x40 0x41 0x48 0x49 (U2) 0x4A (U1) 0x51\n", found);
+
+  shieldAdcsBegin(true);
+}
+
+// Looks for U2 (0x49) and U1 (0x4A, or 0x4B if its ADDR was moved to SCL) and sets them up. Only adds: a chip found
+// once stays found. Call with V50_SW on - 2026-11-27 both were NOT FOUND at every boot while the check ran before
+// setShieldPower(true), and found as soon as the rail was on (I2CScan). Returns true when both are there.
+bool shieldAdcsBegin(bool verbose) {
+  if (!foundShieldSensorADC && shieldSensorADC.begin()) {
+    shieldSensorADC.setGain(0);  // +-6.144 V: the sensors and the ADS1115 run from 5 V
+    foundShieldSensorADC = true;
+    if (verbose) Serial.println("U2 found: the sensor inputs are read");
+  }
+  if (!foundShieldConfigADC) {
+    if (i2cDevicePresent(GLORIA_ADS_CONFIG_ADDR_ALT)) {
+      shieldConfigADC = &shieldConfigADCatScl;
+      shieldConfigAddr = GLORIA_ADS_CONFIG_ADDR_ALT;
+    } else {
+      shieldConfigADC = &shieldConfigADCatSda;
+      shieldConfigAddr = GLORIA_ADS_CONFIG_ADDR;
+    }
+    if (shieldConfigADC->begin()) {
+      shieldConfigADC->setGain(0);
+      foundShieldConfigADC = true;
+      if (verbose) Serial.println("U1 found: SW1 is read");
+    }
+  }
+  foundSw1Sense = foundShieldConfigADC || foundConfigExpander;
+  if (verbose) Serial.printf("Gloria U2 0x%02X %s, U1 0x%02X %s\n", GLORIA_ADS_SENSORS_ADDR, foundShieldSensorADC ? "OK" : "NOT FOUND",
+                             shieldConfigAddr, foundShieldConfigADC ? "OK" : "NOT FOUND");
+  return foundShieldSensorADC && foundShieldConfigADC;
 }
 
 // The main switch SW1 is known to be off. False when it cannot be read (U1 / expander missing): the pump may run.
@@ -2226,9 +2300,15 @@ void showSplash() {
   int16_t x1, y1;
   uint16_t w, h;
   display.getTextBounds("Gloria", 0, 0, &x1, &y1, &w, &h);
-  display.setCursor((SCREEN_WIDTH - w) / 2, 10);
+  display.setCursor((SCREEN_WIDTH - w) / 2, 6);
   display.print("Gloria");
-  centerText(__DATE__ " " __TIME__, 50);
+  char v[8];
+  snprintf(v, sizeof(v), "v%d", FIRMWARE_VERSION);
+  display.getTextBounds(v, 0, 0, &x1, &y1, &w, &h);
+  display.setCursor((SCREEN_WIDTH - w) / 2, 28);
+  display.print(v);
+  display.setTextSize(1);
+  centerText(__DATE__ " " __TIME__, 54);
   display.display();
   delay(2000);
 }
@@ -2381,11 +2461,12 @@ static const char *chargerText() {
 
 static void oledScreenPower() {
   char line[22];
-  display.println("Solar panel");
-  snprintf(line, sizeof(line), " %5.2f V  %6d mA", langleyData.solarVoltage, (int)langleyData.solarCurrentMa);
+  // one line each (21 characters): "Sol 18.92V   58mA v6" / "Bat 13.62V   -10mA", the firmware version at the right
+  char ver[8];
+  snprintf(ver, sizeof(ver), "v%d", FIRMWARE_VERSION);
+  snprintf(line, sizeof(line), "Sol %5.2fV %4dmA %3s", langleyData.solarVoltage, (int)langleyData.solarCurrentMa, ver);
   display.println(line);
-  display.println("Battery");
-  snprintf(line, sizeof(line), " %5.2f V  %6d mA", langleyData.batteryVoltage, (int)langleyData.batteryCurrentMa);
+  snprintf(line, sizeof(line), "Bat %5.2fV %5dmA", langleyData.batteryVoltage, (int)langleyData.batteryCurrentMa);
   display.println(line);
   snprintf(line, sizeof(line), "Chg %-9s %s", chargerText(), operatingStatusText(langleyData.operatingStatus));
   display.println(line);
@@ -2958,7 +3039,7 @@ void setup() {
   pinMode(SHIELD_POWER_PIN, OUTPUT);
   digitalWrite(SHIELD_POWER_PIN, SHIELD_POWER_OFF);
 
-  if (debug) Serial.println("Gloria starting...");
+  if (debug) Serial.printf("Gloria v%d starting... (built %s %s)\n", FIRMWARE_VERSION, __DATE__, __TIME__);
   if (debug) {
     Serial.printf("GloriaData size=%u  SensorSampleRecord size=%u\n", (unsigned)sizeof(GloriaData), (unsigned)sizeof(SensorSampleRecord));
   }
@@ -3064,19 +3145,13 @@ void setup() {
     errorManager.setI2CError(I2C_DEVICE0_ERROR);
   }
 
-  // ---- Gloria shield ADCs (on V50, always powered) ----
-  foundShieldSensorADC = shieldSensorADC.begin();
-  shieldSensorADC.setGain(0);  // +-6.144 V: the sensors and the ADS1115 run from 5 V
-  if (i2cDevicePresent(GLORIA_ADS_CONFIG_ADDR_ALT)) {
-    shieldConfigADC = &shieldConfigADCatScl;
-    shieldConfigAddr = GLORIA_ADS_CONFIG_ADDR_ALT;
-  }
-  foundShieldConfigADC = shieldConfigADC->begin();
-  shieldConfigADC->setGain(0);
-  if (debug) Serial.printf("Gloria U2 0x%02X %s, U1 0x%02X %s\n", GLORIA_ADS_SENSORS_ADDR, foundShieldSensorADC ? "OK" : "NOT FOUND",
-                           shieldConfigAddr, foundShieldConfigADC ? "OK" : "NOT FOUND");
+  // ---- Gloria shield ADCs U1 / U2 ----
+  // V50_SW on first: with it off U1 and U2 do not answer (seen at every boot until 2026-11-27, when this check ran
+  // before the "Shield rail" step below). The rail is switched on again there; setShieldPower is idempotent.
+  setShieldPower(true);
+  delay(100);
   foundConfigExpander = configExpanderBegin();
-  foundSw1Sense = foundShieldConfigADC || foundConfigExpander;
+  shieldAdcsBegin(debug);
   if (debug) Serial.printf("Config expander 0x%02X %s\n", CONFIG_EXPANDER_ADDR, foundConfigExpander ? "OK" : "not fitted (rev 1 ladder)");
   decodeConfigSwitch();  // function (switches 1-4) and usingSolarPower (switch 5)
 
@@ -3322,6 +3397,12 @@ void loop() {
     }
 
     updateFlow();
+    // U1 / U2 missed at boot: look again once a minute while the shield rail is on (shieldAdcsBegin)
+    static uint32_t shieldAdcRetryMs = 0;
+    if ((!foundShieldConfigADC || !foundShieldSensorADC) && shieldPowered && nowMs - shieldAdcRetryMs >= 60000UL) {
+      shieldAdcRetryMs = nowMs;
+      shieldAdcsBegin(debug);
+    }
     readGloriaShield();  // SW1 for the no-flow check, every second
     pumpApplyWebChanges();
     pumpControl();
@@ -3492,6 +3573,9 @@ void loop() {
     } else if (command.startsWith("SensorAutoAddress")) {
       rs485Bus.setAutoAddress(generalFunctions.getValue(command, '#', 1) != "off");
       Serial.printf("Ok-SensorAutoAddress %s\n", rs485Bus.autoAddress ? "on" : "off");
+    } else if (command.startsWith("I2CScan")) {
+      i2cScan();
+      Serial.println(F("Ok-I2CScan"));
     } else if (command.startsWith("GetGloriaShield")) {
       readGloriaShield();
       Serial.printf("relay %s  SW1 %s (coil %.2f V)  mode pin %s  START %s  config raw %d\n", pumpRelayOn ? "ON" : "off",
