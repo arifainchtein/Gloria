@@ -102,7 +102,7 @@ The nine LEDs sit in groups of 4, 4 and 1. In the firmware (`updateStatusLed()`)
 | 8 | Pump mode | green = AUTO, blue = MANUAL |
 | 9 | Pump | off = not running, green = running, flashing red = stopped for no flow |
 
-All nine yellow: AUTO could run, but a device the pump rule uses is not heard, so the pump is off. LEDs 5, 6 and 8 red and LED 9 flashing red: the pump ran with no flow and was stopped. Press START or clear the fault on the web page. The LEDs are off at night and on a low battery, and they flash on and off while CLOUDY.
+All nine yellow: AUTO could run, but a device the pump rule uses is not heard, so the pump is off. LED 9 flashing red: the pump ran with no flow and was stopped; the other LEDs keep showing their own status. Press START or clear the fault on the web page. The LEDs are off at night and on a low battery, and they flash on and off while CLOUDY.
 
 ## RS485 sensors (plug and play)
 

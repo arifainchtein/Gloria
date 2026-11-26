@@ -721,8 +721,7 @@ function showLeds(st) {
     function cell(i) {
         var name = LED_COLOURS[String(st.leds[i]).toLowerCase()] || 'off';
         var shown = LED_SHOWN[name];
-        var faultLed = st.fault && name === 'red' && (i === 4 || i === 5 || i === 7 || i === 8);  // no-flow fault
-        var text = stale ? 'data stale' : faultLed ? 'no flow' : (LED_INFO[i][1][name] || name);
+        var text = stale ? 'data stale' : (i === 8 && st.fault) ? 'no flow' : (LED_INFO[i][1][name] || name);
         var blink = i === 8 && st.fault && !stale;
         var dot = shown ? 'background:' + shown + ';box-shadow:0 0 6px ' + shown + ';' : 'background:#e3e6ea;border:1px solid #c8ccd2;';
         if (name === 'white') dot += 'border:1px solid #c8ccd2;';

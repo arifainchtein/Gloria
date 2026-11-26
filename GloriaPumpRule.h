@@ -10,7 +10,7 @@
 //
 // Protections the firmware adds on top (not part of the rule, cannot be switched off):
 //   - a device the rule uses not heard for "stale" seconds: pump off, all LEDs yellow
-//   - pump on and the flow still 0 after "dryRunSec": pump off, LEDs 4-8 red, latched until START
+//   - pump on and the flow still 0 after "dryRunSec": pump off, LED 8 flashing red, latched until START
 //     is pressed or ClearPumpFault
 //   - battery in SLEEP or COMMA: pump off (Gloria goes to sleep)
 //   - MANUAL mode: START toggles the pump; it stops after "manualMin" minutes or below "manualMinV"

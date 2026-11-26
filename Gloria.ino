@@ -98,7 +98,7 @@
 // ============================================================
 // Firmware version, shown on the OLED splash at boot and printed on serial. Matches the factory's release number
 // (Release v<N> commits, GitHub release <N>): bump it before each export. v5 was the last release before this was added.
-#define FIRMWARE_VERSION 7
+#define FIRMWARE_VERSION 8
 
 #define LED_DATA_PIN 16        // WS2812B chain data through R9 330
 #define PUMP_RELAY_PIN 17      // Q3 gate; HIGH = relay on = pump allowed to run (NC opens). Only closes if SW1 is closed
@@ -1005,7 +1005,7 @@ portMUX_TYPE pumpRuleMux = portMUX_INITIALIZER_UNLOCKED;
 extern int loraRxRssi;  // defined with the LoRa receive buffer below
 PumpReason pumpReason = PUMP_IDLE;
 bool pumpDataStale = false;    // all LEDs yellow
-bool pumpDryRunFault = false;  // LEDs 4-8 red
+bool pumpDryRunFault = false;  // LED 8 flashes red
 uint32_t pumpOnSinceMs = 0;
 uint32_t flowZeroSinceMs = 0;
 
@@ -2561,7 +2561,8 @@ void updateDisplays() {
 //   7 pump mode: green = AUTO, blue = MANUAL
 //   8 pump: off = not running, green = running, red flashing = stopped for no flow (blinkPumpFaultLed())
 //   all yellow: AUTO could run but a device the rule uses is stale - pump off
-//   4, 5, 7 red and 8 flashing red: pump stopped for no flow - press START to clear (6 keeps showing SW1)
+//   8 flashing red: pump stopped for no flow - press START to clear. The other LEDs keep showing their own status
+//   (Ari, 2026-11-27: LED 7 had turned red in a fault and no longer said AUTO / MANUAL)
 // deviceviews-detail.js (gloriaLedRow) shows the same colours on the Gloria card - keep the two in step.
 void updateStatusLed() {
   // COMMA / NO_LED: battery protection takes priority over status indication - LEDs off (as Langley).
@@ -2599,10 +2600,7 @@ void updateStatusLed() {
   if (foundSw1Sense) statusLeds[6] = emergencyClosed ? CRGB::Green : CRGB(255, 200, 0);
   statusLeds[7] = autoMode() ? CRGB::Green : CRGB::Blue;
   if (pumpRelayOn) statusLeds[8] = CRGB::Green;
-  if (pumpDryRunFault) {
-    statusLeds[4] = statusLeds[5] = statusLeds[7] = CRGB::Red;
-    statusLeds[8] = CRGB::Red;
-  }
+  if (pumpDryRunFault) statusLeds[8] = CRGB::Red;  // flashes: showStatusLeds / blinkPumpFaultLed
   showStatusLeds(cloudySkip);
 }
 
