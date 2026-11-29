@@ -646,6 +646,43 @@ bool oledBegin() {
   return display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR, true, false);  // Wire already started
 }
 
+// The OLED has no reset line. From a cold power-up (2026-11-30, bench supply on the solar input) it came up with a
+// white haze or white lines over the text, which a reset (power already steady) cleared - the module was probably
+// not ready when setup() initialised it. So it is initialised again a few seconds after boot, then redrawn.
+#define OLED_REINIT_AFTER_MS 3000UL
+void oledReinitOnce() {
+  static bool done = false;
+  if (done || millis() < OLED_REINIT_AFTER_MS) return;
+  done = true;
+  if (!shieldPowered) return;
+  bool wasFound = foundOled;
+  foundOled = oledBegin();
+  if (debug) Serial.printf("OLED re-init: %s\n", foundOled ? "OK" : "NOT FOUND");
+  if (!foundOled) return;
+  if (awakeDark) {
+    display.ssd1306_command(SSD1306_DISPLAYOFF);  // begin() turned it on; awake and dark keeps it off
+  } else if (wasFound) {
+    updateDisplays();
+  } else {
+    showSplash();  // missed at boot, so the splash was never shown
+  }
+}
+
+// Valentino U8 (solar) and U9 (battery). Adafruit_INA219::begin() can be called again: it only creates the I2C
+// device the first time. A monitor found once stays found.
+void inaMonitorsBegin(bool verbose) {
+  bool solarBefore = foundSolarMonitor, batteryBefore = foundBatteryMonitor;
+  if (!foundSolarMonitor) foundSolarMonitor = solarMonitor.begin();
+  if (!foundBatteryMonitor) foundBatteryMonitor = batteryMonitor.begin();
+  if (verbose && foundSolarMonitor != solarBefore) Serial.println("solar INA219 OK");
+  if (verbose && foundBatteryMonitor != batteryBefore) Serial.println("battery INA219 OK");
+  if (!foundSolarMonitor || !foundBatteryMonitor) {
+    if (verbose && !foundSolarMonitor) Serial.println("solar INA219 NOT FOUND");
+    if (verbose && !foundBatteryMonitor) Serial.println("battery INA219 NOT FOUND");
+    errorManager.setI2CError(I2C_DEVICE0_ERROR);
+  }
+}
+
 bool i2cDevicePresent(uint8_t address) {
   Wire.beginTransmission(address);
   return Wire.endTransmission() == 0;
@@ -3165,20 +3202,17 @@ void setup() {
   vitalSigns.recordWakeVoltage(quickReadBusVoltage());  // before LoRa/WiFi add any load
   hourlySolarPowerData = solarInfo->calculateActualPower(currentTimerRecord);
 
-  // ---- Current/power monitors ----
-  foundSolarMonitor = solarMonitor.begin();
-  foundBatteryMonitor = batteryMonitor.begin();
-  if (debug) Serial.println(foundSolarMonitor ? "solar INA219 OK" : "solar INA219 NOT FOUND");
-  if (debug) Serial.println(foundBatteryMonitor ? "battery INA219 OK" : "battery INA219 NOT FOUND");
-  if (!foundSolarMonitor || !foundBatteryMonitor) {
-    errorManager.setI2CError(I2C_DEVICE0_ERROR);
-  }
-
   // ---- Gloria shield ADCs U1 / U2 ----
   // V50_SW on first: with it off U1 and U2 do not answer (seen at every boot until 2026-11-27, when this check ran
   // before the "Shield rail" step below). The rail is switched on again there; setShieldPower is idempotent.
   setShieldPower(true);
   delay(100);
+
+  // ---- Current/power monitors ----
+  // After V50_SW, like U1 / U2: 2026-11-30 both INA219s were NOT FOUND at boot (rail still off), yet I2CScan found
+  // them at 0x40 / 0x41 minutes later. Retried once a minute in loop() if missed.
+  inaMonitorsBegin(debug);
+
   foundConfigExpander = configExpanderBegin();
   shieldAdcsBegin(debug);
   if (debug) Serial.printf("Config expander 0x%02X %s\n", CONFIG_EXPANDER_ADDR, foundConfigExpander ? "OK" : "not fitted (rev 1 ladder)");
@@ -3213,7 +3247,7 @@ void setup() {
 
   // ---- Shield rail, OLED and status LEDs ----
   setShieldPower(true);
-  delay(100);  // let V50_SW settle before talking to the OLED
+  delay(250);  // let V50_SW and the OLED module's own supply settle (was 100 ms; see oledReinitOnce())
   foundOled = oledBegin();
   if (debug) Serial.println(foundOled ? "OLED OK" : "OLED NOT FOUND");
   FastLED.addLeds<WS2812, LED_DATA_PIN, GRB>(statusLeds, NUM_STATUS_LEDS);
@@ -3432,6 +3466,13 @@ void loop() {
       shieldAdcRetryMs = nowMs;
       shieldAdcsBegin(debug);
     }
+    // INA219s missed at boot: same once-a-minute retry. Until they answer, solar and battery read 0
+    static uint32_t inaRetryMs = 0;
+    if ((!foundSolarMonitor || !foundBatteryMonitor) && shieldPowered && nowMs - inaRetryMs >= 60000UL) {
+      inaRetryMs = nowMs;
+      inaMonitorsBegin(debug);
+    }
+    oledReinitOnce();
     readGloriaShield();  // SW1 for the no-flow check, every second
     pumpApplyWebChanges();
     pumpControl();
@@ -3605,6 +3646,28 @@ void loop() {
     } else if (command.startsWith("I2CScan")) {
       i2cScan();
       Serial.println(F("Ok-I2CScan"));
+    } else if (command.startsWith("OledTest")) {
+      // OledTest#on: every pixel lit at full contrast, whatever is in the display RAM (SSD1309 0xA5), to tell a dead
+      // panel / panel-voltage booster (stays black) from a drawing problem (lights white). OledTest#off goes back.
+      // Added 2026-11-30: OLED answered on I2C ("OLED OK", re-init OK, VCC 4.9 V) but the screen was black.
+      bool on = generalFunctions.getValue(command, '#', 1) != "off";
+      if (!foundOled || !shieldPowered) {
+        Serial.printf("Failure-OledTest OLED %s, shield rail %s\n", foundOled ? "found" : "NOT FOUND", shieldPowered ? "on" : "off");
+      } else {
+        if (on) {
+          display.ssd1306_command(SSD1306_DISPLAYON);
+          display.ssd1306_command(SSD1306_SETCONTRAST);
+          display.ssd1306_command(0xFF);
+          display.ssd1306_command(SSD1306_DISPLAYALLON);
+        } else {
+          display.ssd1306_command(SSD1306_DISPLAYALLON_RESUME);
+          display.ssd1306_command(SSD1306_SETCONTRAST);
+          display.ssd1306_command(0xCF);  // Adafruit_SSD1306's begin() value for SSD1306_SWITCHCAPVCC
+          if (awakeDark) display.ssd1306_command(SSD1306_DISPLAYOFF);
+          else updateDisplays();
+        }
+        Serial.printf("Ok-OledTest %s\n", on ? "on (all pixels should be white)" : "off");
+      }
     } else if (command.startsWith("GetGloriaShield")) {
       readGloriaShield();
       Serial.printf("relay %s  SW1 %s (coil %.2f V)  mode pin %s  START %s  config raw %d\n", pumpRelayOn ? "ON" : "off",
