@@ -15,7 +15,7 @@
 //   3. Every 2 s reads registers 0-7 from the sensor it found (function 03, or 04 if only that answered), and prints them raw.
 //      Pour a little water on the sensor and watch which register changes.
 //
-// Serial commands (115200, newline): Scan | Listen | Read#ADDR#REG#COUNT[#FN] | Poll#on | Poll#off | Baud#4800 (or 2400/9600/19200)
+// Serial commands (115200, newline): Scan | Listen | Read#ADDR#REG#COUNT[#FN] | Write#ADDR#REG#VALUE | Poll#on | Poll#off | Baud#4800 (or 2400/9600/19200)
 // Works for any Modbus RTU sensor, e.g. a multi-value soil sensor: Scan, then Read#1#0#8 and watch the values.
 
 #include <Arduino.h>
@@ -144,6 +144,39 @@ int modbusRead(uint8_t addr, uint8_t fn, uint16_t reg, uint16_t count, uint16_t*
   return regs;
 }
 
+// Sends a Modbus write single register (function 06). The reply is an echo of the request, so the
+// Clipsall's own echo comes first and the device's reply second. Returns true if the device confirmed.
+bool modbusWrite(uint8_t addr, uint16_t reg, uint16_t value) {
+  uint8_t req[8] = {addr, 6, (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(value >> 8), (uint8_t)value, 0, 0};
+  uint16_t crc = modbusCrc(req, 6);
+  req[6] = crc & 0xFF;
+  req[7] = crc >> 8;
+  sendFrame(req, sizeof(req));
+  printHex("  sent    ", req, sizeof(req));
+
+  uint8_t buf[64];
+  size_t n = readFrame(buf, sizeof(buf), REPLY_TIMEOUT_MS);
+  size_t offset = 0;
+  if (n >= 8 && memcmp(buf, req, 8) == 0) {   // echo of our own request
+    offset = 8;
+    if (n == 8) {
+      n = readFrame(buf + 8, sizeof(buf) - 8, REPLY_TIMEOUT_MS);
+      n = n ? n + 8 : 8;
+    }
+  } else if (n > 0) {
+    Serial.println("  (no echo: check the Clipsall RX path)");
+  }
+  uint8_t* r = buf + offset;
+  size_t rn = n - offset;
+  if (rn == 0) { Serial.println("  no reply"); return false; }
+  printHex("  received", r, rn);
+  if (rn < 5 || modbusCrc(r, rn - 2) != (uint16_t)(r[rn - 2] | (r[rn - 1] << 8))) { Serial.println("  bad CRC"); return false; }
+  if (r[1] & 0x80) { Serial.printf("  Modbus exception code %u (1 bad function, 2 bad register, 3 bad value)\n", r[2]); return false; }
+  if (rn == 8 && memcmp(r, req, 6) == 0) { Serial.println("  OK - written"); return true; }
+  Serial.println("  unexpected reply");
+  return false;
+}
+
 void listen(uint32_t ms) {
   Serial.printf("Listening %lu ms for data the sensor sends on its own...\n", (unsigned long)ms);
   uint32_t start = millis();
@@ -163,8 +196,8 @@ void listen(uint32_t ms) {
 }
 
 void scan() {
-  Serial.printf("Scanning Modbus addresses 1-10 and 255 at %lu baud, functions 03 and 04, register 0 ...\n", (unsigned long)rs485Baud);
-  const uint8_t addrs[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 255};
+  Serial.printf("Scanning Modbus addresses 1-16 and 255 at %lu baud, functions 03 and 04, register 0 ...\n", (unsigned long)rs485Baud);
+  const uint8_t addrs[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 255};
   for (uint8_t fn = 3; fn <= 4; fn++) {
     for (uint8_t a : addrs) {
       uint16_t v;
@@ -223,8 +256,13 @@ void handleCommand(String cmd) {
       int n = modbusRead(a, f, r, c, v, true);
       for (int i = 0; i < n; i++) Serial.printf("  reg %d = %u (0x%04X, signed %d)\n", r + i, v[i], v[i], (int16_t)v[i]);
     } else Serial.println("Read#ADDR#REG#COUNT[#FN], e.g. Read#1#0#4 or Read#1#0#4#4");
+  } else if (cmd.startsWith("Write#")) {
+    int a, r, v;
+    if (sscanf(cmd.c_str(), "Write#%d#%d#%d", &a, &r, &v) == 3 && a >= 0 && a <= 247 && r >= 0 && r <= 65535 && v >= 0 && v <= 65535) {
+      modbusWrite(a, r, v);
+    } else Serial.println("Write#ADDR#REG#VALUE (function 06), e.g. Write#1#101#1");
   } else {
-    Serial.println("Commands: Scan | Listen | Read#ADDR#REG#COUNT[#FN] | Poll#on | Poll#off | Baud#4800");
+    Serial.println("Commands: Scan | Listen | Read#ADDR#REG#COUNT[#FN] | Write#ADDR#REG#VALUE | Poll#on | Poll#off | Baud#4800");
   }
 }
 

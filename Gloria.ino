@@ -3,10 +3,6 @@
 // Firmware for "Gloria" - a solar pump controller.
 // Hardware = 1x Valentino base PCB + 1x Gloria shield PCB.
 //
-// This is Langley.ino (Projects/Langley, v19) with the Langley shield code (fence-pulse sense,
-// energizer battery monitor, two TM1637 displays) taken out and the Gloria shield put in. The
-// Valentino base code - power management, sleep, LoRa, WiFi, vital signs, device commands, relay
-// mode - is Langley's, unchanged. Pump control logic is not written yet: the pump relay stays off.
 //
 //   Valentino Build 3 (base board): ESP32-WROOM-32E, PCF8563 RTC, RA-02 (SX1278)
 //   LoRa module, MCP9808 board-temperature sensor (I2C 0x18), TPL5010 hardware
@@ -242,7 +238,8 @@ ADS1115 shieldSensorADC(GLORIA_ADS_SENSORS_ADDR);
 ADS1115 shieldConfigADCatSda(GLORIA_ADS_CONFIG_ADDR);
 ADS1115 shieldConfigADCatScl(GLORIA_ADS_CONFIG_ADDR_ALT);
 ADS1115 *shieldConfigADC = &shieldConfigADCatSda;
-// OLED like Annabelle's (Adafruit_SSD1306 on the SSD1309); clock kept at I2C_CLOCK_HZ during and after transfers
+// OLED like Annabelle's (Adafruit_SSD1306 on the SSD1309); clock kept at I2C_CLOCK_HZ during and after transfers.
+// U8g2's SSD1309 driver was tried 2026-11-30 and dropped: the white lines were a mechanical fault at the module.
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET, I2C_CLOCK_HZ, I2C_CLOCK_HZ);
 
 CRGB statusLeds[NUM_STATUS_LEDS];
@@ -321,6 +318,22 @@ public:
         const char *e = rs485Bus.requestSetAddress((uint8_t)param(request, "i").toInt(), (uint8_t)param(request, "addr").toInt(),
                                                    reg.length() ? (uint16_t)strtol(reg.c_str(), nullptr, 0) : MSB_NO_REGISTER,
                                                    fn.length() ? (uint8_t)strtol(fn.c_str(), nullptr, 0) : 0);
+        err = e ? e : "";
+      } else if (formName == "SetConverterSetting") {
+        // RS485SensorConverter terminal (2026-12-07): addr, t (1-4), and q (flow meter) and / or fullKPa (pressure
+        // sensor at 4.5 V); an empty one is left as it is. Same as SetRemoteFlowQ / SetRemotePressureRange.
+        String q = param(request, "q"), full = param(request, "fullKPa");
+        const char *e = rs485Bus.requestConverterSetting((uint8_t)param(request, "addr").toInt(), (uint8_t)param(request, "t").toInt(),
+                                                         q.length() ? q.toFloat() : NAN, full.length() ? full.toFloat() : NAN);
+        err = e ? e : "";
+      } else if (formName == "CalibrateFlow") {
+        // addr, t, action start | stop (with ml) | cancel - CalibrateRemoteFlowStart / Stop; the result is the JSON's calMsg
+        String action = param(request, "action");
+        uint8_t addr = (uint8_t)param(request, "addr").toInt(), t = (uint8_t)param(request, "t").toInt();
+        const char *e = action == "cancel" ? rs485Bus.cancelCalibration(addr, t)
+                        : action == "start" ? rs485Bus.requestCalibration(addr, t, false)
+                        : action == "stop"  ? rs485Bus.requestCalibration(addr, t, true, param(request, "ml").toFloat())
+                                            : "Unknown action";
         err = e ? e : "";
       }
       if (err.length()) request->send(400, "text/plain", err);
@@ -639,6 +652,38 @@ void setShieldPower(bool on) {
 void setPumpRelay(bool on) {
   pumpRelayOn = on;
   digitalWrite(PUMP_RELAY_PIN, on ? HIGH : LOW);
+}
+
+// V50_SW (OLED + LEDs) off for offMs with SDA / SCL held low, then I2C restarted; the caller switches the rail on
+// again. 2026-12-07: after an upload the OLED froze with a white haze over the last screen - it still answered on
+// I2C (I2CScan) but ignored every command (OledTest included); a reset did not clear it (the rail stays on through
+// a reset), a full power-off did. The lines are held low because the pull-ups could otherwise keep the OLED half
+// powered through its SDA / SCL pins. SCL goes low first and SDA is released first, so no START / STOP is sent.
+#define OLED_POWER_OFF_MS 1000UL
+void shieldRailOffWithI2cLow(uint32_t offMs) {
+  setShieldPower(false);
+  Wire.end();
+  pinMode(SCL_PIN, OUTPUT);
+  digitalWrite(SCL_PIN, LOW);
+  pinMode(SDA_PIN, OUTPUT);
+  digitalWrite(SDA_PIN, LOW);
+  delay(offMs);
+  pinMode(SDA_PIN, INPUT);
+  pinMode(SCL_PIN, INPUT);
+  delay(5);
+  Wire.begin();
+  Wire.setClock(I2C_CLOCK_HZ);
+}
+
+// OledPowerCycle: the above, then the rail on and the OLED started and redrawn
+void oledPowerCycle() {
+  shieldRailOffWithI2cLow(OLED_POWER_OFF_MS);
+  setShieldPower(true);
+  delay(250);  // as in setup(): let V50_SW and the OLED module's own supply settle
+  foundOled = oledBegin();
+  if (!foundOled) return;
+  if (awakeDark) display.ssd1306_command(SSD1306_DISPLAYOFF);
+  else updateDisplays();
 }
 
 bool oledBegin() {
@@ -1332,6 +1377,16 @@ void updateFlow() {
 // Non-blocking: rs485Bus.poll() runs every loop() pass. Serial: GetSensors, ScanSensors[#full],
 // ForgetSensor#<n>, SensorAutoAddress#on|off, SensorRole#<n>#<other|rain|soilref|soiltest>,
 // SensorAddress#<n>#<new address>[#<register>#<function>]. Web page: the S card (GloriaServlet GetSensors etc.).
+// RS485SensorConverter boards (2026-12-07) are found by the same scan on addresses 20-35 (their base register
+// 100 = 20 plus their DIP switches; SensorAddress#<n>#<new> writes the base for them). Other sensors are moved
+// to 10-19. The bus turns the converter's raw counts / ratios into L/min, litres (counted since Gloria booted),
+// kPa and C, with per address + terminal settings: SetRemoteFlowQ#<address>#<terminal>#<q> (F Hz = q x L/min;
+// default 4.8) and SetRemotePressureRange#<address>#<terminal>#<kPa at 4.5 V> (default 34.47 = 0-5 psi).
+// Flow calibration like Paula's: CalibrateRemoteFlowStart#<address>#<terminal>, let a known volume through,
+// CalibrateRemoteFlowStop#<address>#<terminal>#<mL>: q = pulses / (litres x 60), saved; result in GetSensors.
+// DYP-A02YY4W RS485 ultrasonic (2026-12-07, e.g. TopShed's trough through the ClipsallJunctionBoxWaterTrough_RS485
+// board): driver "dypa02", factory address 1 at 9600, moved to 10-19 like the other sensors; values: distance mm
+// (NAN when it sees no target) and the sensor's own air temperature. Plug it in after the converters are on 20-35.
 // The rain sensor (due early December) has no driver yet: it will show as unknown until its map is known.
 // (rs485 and rs485Bus are declared above GloriaWifiManager, which serves them to the web page)
 
@@ -2490,13 +2545,13 @@ static void oledScreenRs485() {
       display.println(line);
       lines++;
     } else if (d.driver >= 0) {
-      const ModbusSensorDriver &drv = MODBUS_SENSOR_DRIVERS[d.driver];
+      uint8_t nv = modbusValueCount(d);  // a converter's values depend on what is on its terminals
       snprintf(line, sizeof(line), "%.17s #%u", id, d.address);
       display.println(line);
       lines++;
-      for (uint8_t v = 0; v < drv.valueCount && lines < 6; v += 2) {
-        oledValueCell(drv.values[v], d.values[v], 0);
-        if (v + 1 < drv.valueCount) oledValueCell(drv.values[v + 1], d.values[v + 1], OLED_COL2_X);
+      for (uint8_t v = 0; v < nv && lines < 6; v += 2) {
+        oledValueCell(modbusValueInfo(d, v), d.values[v], 0);
+        if (v + 1 < nv) oledValueCell(modbusValueInfo(d, v + 1), d.values[v + 1], OLED_COL2_X);
         display.println();
         lines++;
       }
@@ -3019,6 +3074,9 @@ void sendSensorSamples(bool force = false) {
   for (uint8_t i = 0; i < n; i++) {
     const ModbusSensorDevice &d = devs[i];
     if (d.driver < 0 || d.status != MSB_STATUS_OK || d.lastOkMs == 0 || now - d.lastOkMs > 60000UL) continue;
+    // Not sensor converters yet: their values depend on what is on each terminal, which Annabelle cannot tell
+    // from the driver id alone (needs its own record or value ids in the sample)
+    if (modbusIsConverter(d)) continue;
     const ModbusSensorDriver &drv = MODBUS_SENSOR_DRIVERS[d.driver];
     SensorSampleRecord r;
     memset(&r, 0, sizeof(r));
@@ -3035,7 +3093,7 @@ void sendSensorSamples(bool force = false) {
     r.role = d.role;
     strncpy(r.driver, drv.id, sizeof(r.driver) - 1);
     r.sensorAddress = d.address;
-    r.valueCount = min((int)drv.valueCount, SENSOR_SAMPLE_VALUES);
+    r.valueCount = min((int)modbusValueCount(d), SENSOR_SAMPLE_VALUES);
     for (uint8_t k = 0; k < SENSOR_SAMPLE_VALUES; k++) r.values[k] = k < r.valueCount ? d.values[k] : NAN;
     r.latitude = langleyData.latitude;
     r.longitude = langleyData.longitude;
@@ -3205,6 +3263,9 @@ void setup() {
   // ---- Gloria shield ADCs U1 / U2 ----
   // V50_SW on first: with it off U1 and U2 do not answer (seen at every boot until 2026-11-27, when this check ran
   // before the "Shield rail" step below). The rail is switched on again there; setShieldPower is idempotent.
+  // After a power-up or a reset (not a deep-sleep wake) the rail is held off 1 s first, I2C lines low, so a reset
+  // also clears a frozen OLED (see shieldRailOffWithI2cLow). Adds 1 s to those boots only.
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED) shieldRailOffWithI2cLow(OLED_POWER_OFF_MS);
   setShieldPower(true);
   delay(100);
 
@@ -3640,12 +3701,39 @@ void loop() {
                                                  fn.length() ? (uint8_t)strtol(fn.c_str(), nullptr, 0) : 0);
       if (e) Serial.printf("Failure-SensorAddress %s\n", e);
       else Serial.println(F("Ok-SensorAddress started, see GetSensors for the result"));
+    } else if (command.startsWith("SetRemoteFlowQ") || command.startsWith("SetRemotePressureRange")) {
+      // SetRemoteFlowQ#<address>#<terminal 1-4>#<q>, SetRemotePressureRange#<address>#<terminal>#<kPa at 4.5 V>
+      bool flowQ = command.startsWith("SetRemoteFlowQ");
+      float x = generalFunctions.getValue(command, '#', 3).toFloat();
+      const char *e = rs485Bus.requestConverterSetting((uint8_t)generalFunctions.getValue(command, '#', 1).toInt(),
+                                                       (uint8_t)generalFunctions.getValue(command, '#', 2).toInt(),
+                                                       flowQ ? x : NAN, flowQ ? NAN : x);
+      if (e) Serial.printf("Failure-%s %s\n", flowQ ? "SetRemoteFlowQ" : "SetRemotePressureRange", e);
+      else Serial.printf("Ok-%s %.3f\n", flowQ ? "SetRemoteFlowQ" : "SetRemotePressureRange", x);
+    } else if (command.startsWith("CalibrateRemoteFlowStart") || command.startsWith("CalibrateRemoteFlowStop")) {
+      // CalibrateRemoteFlowStart#<address>#<terminal 1-4>, CalibrateRemoteFlowStop#<address>#<terminal>#<mL>
+      bool stop = command.startsWith("CalibrateRemoteFlowStop");
+      const char *e = rs485Bus.requestCalibration((uint8_t)generalFunctions.getValue(command, '#', 1).toInt(),
+                                                  (uint8_t)generalFunctions.getValue(command, '#', 2).toInt(), stop,
+                                                  stop ? generalFunctions.getValue(command, '#', 3).toFloat() : 0);
+      const char *name = stop ? "CalibrateRemoteFlowStop" : "CalibrateRemoteFlowStart";
+      if (e) Serial.printf("Failure-%s %s\n", name, e);
+      else Serial.printf("Ok-%s, see GetSensors for the result\n", name);
     } else if (command.startsWith("SensorAutoAddress")) {
       rs485Bus.setAutoAddress(generalFunctions.getValue(command, '#', 1) != "off");
       Serial.printf("Ok-SensorAutoAddress %s\n", rs485Bus.autoAddress ? "on" : "off");
     } else if (command.startsWith("I2CScan")) {
       i2cScan();
       Serial.println(F("Ok-I2CScan"));
+    } else if (command.startsWith("OledPowerCycle")) {
+      // OledPowerCycle: V50_SW (OLED + LEDs) off 1 s with the I2C lines low, then on, OLED started and redrawn.
+      // For a frozen OLED (white haze, screen not changing, OledTest does nothing) - what a full power-off cured.
+      if (!shieldPowered) {
+        Serial.println(F("Failure-OledPowerCycle shield rail is off (asleep / dark), nothing to do"));
+      } else {
+        oledPowerCycle();
+        Serial.printf("Ok-OledPowerCycle OLED %s\n", foundOled ? "OK" : "NOT FOUND");
+      }
     } else if (command.startsWith("OledTest")) {
       // OledTest#on: every pixel lit at full contrast, whatever is in the display RAM (SSD1309 0xA5), to tell a dead
       // panel / panel-voltage booster (stays black) from a drawing problem (lights white). OledTest#off goes back.

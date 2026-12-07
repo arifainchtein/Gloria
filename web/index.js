@@ -1011,7 +1011,7 @@ function showSensorsCard() {
     if (!$('#sensors-auto-address').is(':focus')) $('#sensors-auto-address').prop('checked', !!d.autoAddress);
     $('#sensors-addr-msg').html(d.addrMsg ? 'Address change: ' + escapeHtml(d.addrMsg) + (d.addrBusy ? ' <b>(running)</b>' : '') : '');
     // The card refreshes itself: leave the list alone while a role is being picked or an address typed
-    if ($('#sensors-list').find(':focus').length || $('#sensors-list .sensors-addr-form:visible').length) return;
+    if ($('#sensors-list').find(':focus').length || $('#sensors-list .sensors-addr-form:visible').length || $('#sensors-list .conv-dirty').length) return;
     var roles = d.roles || [];
     var h = '';
     if (!d.devices.length) h = '<p>No sensors found yet. Check sensor power and the A/B wires (swap them if unsure), then press Scan now.</p>';
@@ -1023,19 +1023,24 @@ function showSensorsCard() {
         h += '<div style="font-size:12px;color:#6c757d;">Address ' + s.addr + ' &middot; ' + s.baud + ' baud &middot; ' + sensorAge(s.age)
             + ' &middot; ' + s.reads + ' reads, ' + s.fails + ' failed'
             + ' <button class="btn btn-link btn-sm sensors-addr-open" data-i="' + s.i + '" type="button" style="padding:0 0 0 6px;font-size:12px;vertical-align:baseline;">Change address</button></div>';
-        h += '<div style="font-size:13px;margin-top:4px;">Used as <select class="sensors-role" data-i="' + s.i + '" style="font-size:13px;">';
-        roles.forEach(function(r) { h += '<option value="' + r.id + '"' + (r.id === s.role ? ' selected' : '') + '>' + escapeHtml(r.name) + '</option>'; });
-        h += '</select></div>';
+        if (!s.conv) {
+            h += '<div style="font-size:13px;margin-top:4px;">Used as <select class="sensors-role" data-i="' + s.i + '" style="font-size:13px;">';
+            roles.forEach(function(r) { h += '<option value="' + r.id + '"' + (r.id === s.role ? ' selected' : '') + '>' + escapeHtml(r.name) + '</option>'; });
+            h += '</select></div>';
+        }
         var unknown = s.driver === 'unknown';
         h += '<div class="sensors-addr-form" data-i="' + s.i + '" style="display:none;font-size:13px;margin-top:6px;padding:6px;border:1px solid #dee2e6;border-radius:4px;">'
             + 'New address (1-247): <input class="sensors-addr-new" type="number" min="1" max="247" style="width:70px;"> '
             + (unknown ? '<br>Address register <input class="sensors-addr-reg" type="text" value="0x07D0" style="width:80px;"> '
                        + 'function <select class="sensors-addr-fn"><option value="6">06</option><option value="16">10 (16)</option></select>'
                        + '<div style="color:#6c757d;">No driver for this model yet: 0x07D0 with function 06 is the usual layout; check its manual.</div>'
+                       : s.conv ? '<div style="color:#6c757d;">A sensor converter uses 20-35. Its address switches 5-8 are added to what you set here.</div>'
                        : '<span style="color:#6c757d;">(the model\'s own address register)</span>')
             + '<div style="margin-top:4px;"><button class="btn btn-primary btn-sm sensors-addr-go" data-i="' + s.i + '" type="button">Move</button> '
             + '<button class="btn btn-link btn-sm sensors-addr-cancel" type="button">Cancel</button></div></div>';
-        if (s.values) {
+        if (s.conv) {
+            h += converterBlock(s, d.calMsg);
+        } else if (s.values) {
             h += '<table class="table table-sm" style="margin:4px 0 0 0;font-size:14px;">';
             s.values.forEach(function(v) {
                 h += '<tr><td>' + escapeHtml(v.label) + '</td><td style="text-align:right;">' + (v.v === undefined ? '--' : Number(v.v).toFixed(v.dec))
@@ -1061,6 +1066,119 @@ function sensorsPost(data, okText) {
         error: function(x) { $('#sensors-message').html('<span style="color:#c62828">' + escapeHtml(x.responseText || 'Failed') + '</span>'); }
     });
 }
+
+// ---- RS485SensorConverter boards (2026-12-07) in the S card: each terminal in plain words with its reading, the
+// flow meter's q factor (with a calibration wizard) and the pressure sensor's range. JSON: s.conv = {version, dip,
+// status, uptimeMin, terminals:[{t, type ('-', analog, flow, DS18B20), pulses, totalPulses, ratio, centiC, q,
+// calibrating, fullKPa}]}, values ids flowN / volN / kpaN / tempN; d.calMsg = the last calibration's outcome.
+var FLOW_METERS = [{q: 4.8, name: 'DN25 (1 inch)'}, {q: 0.45, name: 'DN40 (1 1/2 inch)'}, {q: 0.2, name: 'DN50 (2 inch)'}];
+var PRESSURE_RANGES = [{kpa: 34.47, name: '0-5 psi (0-34.5 kPa)'}, {kpa: 103.4, name: '0-15 psi (0-103 kPa)'}, {kpa: 206.8, name: '0-30 psi (0-207 kPa)'},
+    {kpa: 413.7, name: '0-60 psi (0-414 kPa)'}, {kpa: 689.5, name: '0-100 psi (0-690 kPa)'}, {kpa: 1200, name: '0-1.2 MPa (0-1200 kPa)'}];
+
+function convValue(s, id) {
+    var v = (s.values || []).find(function(x) { return x.id === id; });
+    return v && v.v !== undefined && v.v !== null ? v.v : null;
+}
+
+function converterBlock(s, calMsg) {
+    var c = s.conv, a = s.addr;
+    var h = '<div style="font-size:12px;color:#6c757d;margin-top:2px;">Board firmware ' + (c.version / 100).toFixed(2) + ' &middot; running '
+        + (c.uptimeMin < 120 ? c.uptimeMin + ' min' : Math.round(c.uptimeMin / 60) + ' h') + '</div>';
+    c.terminals.forEach(function(m) {
+        var t = m.t, box = 'border-top:1px solid #dee2e6;padding:6px 0 4px 0;margin-top:6px;font-size:14px;';
+        var attrs = ' data-addr="' + a + '" data-t="' + t + '"';
+        if (m.type === 'flow') {
+            var f = convValue(s, 'flow' + t), vol = convValue(s, 'vol' + t);
+            var preset = FLOW_METERS.find(function(x) { return Math.abs(x.q - m.q) < 0.0005; });
+            h += '<div style="' + box + '"><b>S' + t + ' Flow meter</b> <span style="float:right;"><b>' + fixed(f, 2) + '</b> L/min</span>'
+                + '<div style="font-size:12px;color:#6c757d;">' + fixed(vol, 1) + ' L since Gloria started &middot; ' + fixed(m.q * 60, 1) + ' pulses per litre</div>';
+            h += '<div style="margin-top:4px;">Meter <select class="conv-meter"' + attrs + ' style="font-size:13px;">';
+            FLOW_METERS.forEach(function(x) { h += '<option value="' + x.q + '"' + (preset === x ? ' selected' : '') + '>' + x.name + '</option>'; });
+            h += '<option value=""' + (preset ? '' : ' selected') + '>Calibrated / other</option></select>'
+                + ' q <input class="conv-q" type="number" step="0.001" min="0.001"' + attrs + ' value="' + Number(m.q).toFixed(3) + '" style="width:80px;">'
+                + ' <button class="btn btn-outline-primary btn-sm conv-q-save"' + attrs + ' type="button">Save</button></div>';
+            if (m.calibrating) {
+                h += '<div style="margin-top:6px;padding:6px;border:1px solid #f9a825;border-radius:4px;background:#fffde7;">'
+                    + '<b>Calibrating:</b> ' + (m.calPulses !== undefined ? m.calPulses : '?') + ' pulses counted so far.<br>'
+                    + 'When the bucket is filled, shut the water off, measure it and enter it here:<br>'
+                    + '<input class="conv-cal-ml" type="number" min="1" step="1"' + attrs + ' style="width:100px;"> mL '
+                    + '<button class="btn btn-primary btn-sm conv-cal-finish"' + attrs + ' type="button">Finish</button> '
+                    + '<button class="btn btn-link btn-sm conv-cal-cancel"' + attrs + ' type="button">Cancel</button></div>';
+            } else {
+                h += '<div style="margin-top:4px;"><button class="btn btn-link btn-sm conv-cal-open"' + attrs + ' type="button" style="padding:0;">Calibrate with a bucket</button></div>'
+                    + '<div class="conv-cal-intro"' + attrs + ' style="display:none;margin-top:4px;padding:6px;border:1px solid #dee2e6;border-radius:4px;font-size:13px;">'
+                    + '1. Have a bucket or container you can measure (10 litres or more is best).<br>'
+                    + '2. Press Start, then let the water run through the meter into the bucket.<br>'
+                    + '3. Shut the water off, measure what is in the bucket, enter it and press Finish.<br>'
+                    + '<button class="btn btn-primary btn-sm conv-cal-start"' + attrs + ' type="button" style="margin-top:4px;">Start</button> '
+                    + '<button class="btn btn-link btn-sm conv-cal-close" type="button" style="margin-top:4px;">Cancel</button></div>';
+            }
+            if (calMsg && new RegExp('^S' + t + ' on ' + a + '[: ]').test(calMsg))
+                h += '<div style="font-size:12px;margin-top:4px;color:#6c757d;">Last calibration: ' + escapeHtml(calMsg.replace(/^S\d+ on \d+:? ?/, '')) + '</div>';
+            h += '</div>';
+        } else if (m.type === 'analog') {
+            var p = convValue(s, 'kpa' + t);
+            var rp = PRESSURE_RANGES.find(function(x) { return Math.abs(x.kpa - m.fullKPa) < 0.05; });
+            h += '<div style="' + box + '"><b>S' + t + ' Pressure sensor</b> <span style="float:right;"><b>' + fixed(p, 1) + '</b> kPa</span>'
+                + '<div style="font-size:12px;color:#6c757d;">' + (p === null ? '-' : fixed(p / 6.895, 2) + ' psi &middot; ' + fixed(p / 9.807, 2) + ' m of water')
+                + ' &middot; sensor output ' + fixed(m.ratio / 10000 * 5, 2) + ' V</div>';
+            h += '<div style="margin-top:4px;">Range <select class="conv-range"' + attrs + ' style="font-size:13px;">';
+            PRESSURE_RANGES.forEach(function(x) { h += '<option value="' + x.kpa + '"' + (rp === x ? ' selected' : '') + '>' + x.name + '</option>'; });
+            h += '<option value=""' + (rp ? '' : ' selected') + '>Other</option></select>'
+                + ' <input class="conv-kpa" type="number" step="0.01" min="0.01"' + attrs + ' value="' + Number(m.fullKPa).toFixed(2) + '" style="width:80px;"> kPa at 4.5 V'
+                + ' <button class="btn btn-outline-primary btn-sm conv-kpa-save"' + attrs + ' type="button">Save</button></div>'
+                + '<div style="font-size:12px;color:#6c757d;">For 0.5-4.5 V pressure sensors on 5 V. Nothing connected reads as full scale.</div></div>';
+        } else if (m.type === 'DS18B20') {
+            var tc = convValue(s, 'temp' + t);
+            h += '<div style="' + box + '"><b>S' + t + ' Temperature probe</b> <span style="float:right;"><b>' + fixed(tc, 1) + '</b> &deg;C</span>'
+                + (tc === null ? '<div style="font-size:12px;color:#c62828;">No reading: check the probe and its wires</div>' : '') + '</div>';
+        } else {
+            h += '<div style="' + box + 'color:#6c757d;"><b>S' + t + '</b> not fitted on this board</div>';
+        }
+    });
+    h += '<div style="font-size:12px;color:#6c757d;margin-top:6px;">What each terminal is comes from the board\'s switches 1-4 and jumpers: '
+        + 'ON + jumper on = flow meter or temperature probe, OFF + jumper off = pressure sensor.</div>';
+    return h;
+}
+
+function convPost(data, okText) {
+    $('#sensors-list .conv-dirty').removeClass('conv-dirty');
+    sensorsPost(data, okText);
+}
+
+$(document).on('change input', '.conv-meter, .conv-q, .conv-range, .conv-kpa, .conv-cal-ml', function() { $(this).addClass('conv-dirty'); });
+$(document).on('change', '.conv-meter', function() {
+    if ($(this).val()) $('#sensors-list .conv-q[data-addr="' + $(this).data('addr') + '"][data-t="' + $(this).data('t') + '"]').val(Number($(this).val()).toFixed(3)).addClass('conv-dirty');
+});
+$(document).on('change', '.conv-range', function() {
+    if ($(this).val()) $('#sensors-list .conv-kpa[data-addr="' + $(this).data('addr') + '"][data-t="' + $(this).data('t') + '"]').val(Number($(this).val()).toFixed(2)).addClass('conv-dirty');
+});
+$(document).on('click', '.conv-q-save', function() {
+    var a = $(this).data('addr'), t = $(this).data('t');
+    var q = $('#sensors-list .conv-q[data-addr="' + a + '"][data-t="' + t + '"]').val();
+    convPost({formName: 'SetConverterSetting', addr: a, t: t, q: q}, 'S' + t + ' flow meter saved');
+});
+$(document).on('click', '.conv-kpa-save', function() {
+    var a = $(this).data('addr'), t = $(this).data('t');
+    var k = $('#sensors-list .conv-kpa[data-addr="' + a + '"][data-t="' + t + '"]').val();
+    convPost({formName: 'SetConverterSetting', addr: a, t: t, fullKPa: k}, 'S' + t + ' pressure range saved');
+});
+$(document).on('click', '.conv-cal-open', function() {
+    $('#sensors-list .conv-cal-intro[data-addr="' + $(this).data('addr') + '"][data-t="' + $(this).data('t') + '"]').show().addClass('conv-dirty');
+});
+$(document).on('click', '.conv-cal-close', function() { $(this).closest('.conv-cal-intro').hide().removeClass('conv-dirty'); loadSensors(showSensorsCard); });
+$(document).on('click', '.conv-cal-start', function() {
+    convPost({formName: 'CalibrateFlow', action: 'start', addr: $(this).data('addr'), t: $(this).data('t')}, 'Calibration started: let the water run into the bucket');
+});
+$(document).on('click', '.conv-cal-finish', function() {
+    var a = $(this).data('addr'), t = $(this).data('t');
+    var ml = $('#sensors-list .conv-cal-ml[data-addr="' + a + '"][data-t="' + t + '"]').val();
+    if (!(Number(ml) > 0)) { $('#sensors-message').html('<span style="color:#c62828">Enter how many mL went into the bucket</span>'); return; }
+    convPost({formName: 'CalibrateFlow', action: 'stop', addr: a, t: t, ml: ml}, 'Working out the q factor...');
+});
+$(document).on('click', '.conv-cal-cancel', function() {
+    convPost({formName: 'CalibrateFlow', action: 'cancel', addr: $(this).data('addr'), t: $(this).data('t')}, 'Calibration cancelled');
+});
 
 $(document).on('click', '#sensors-info-icon', function() {
     stopPowerInfo();
