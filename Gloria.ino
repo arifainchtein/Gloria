@@ -263,6 +263,20 @@ volatile uint8_t oledScreenSeconds = OLED_SCREEN_SECONDS_DEFAULT;
 
 String oledScreenSecondsSet(const String &value);  // below, with the OLED screens
 
+// Main-screen cards for RS485 values (2026-12-07, Ari: once configured the converter's terminals and the
+// ultrasonic must show on the main screen, chosen with a "Show on main screen" checkbox). Kept as one JSON object
+// in Preferences "gloria"/"mainCards", keyed "<address>.<terminal>" for a converter terminal and "<address>" for a
+// sensor: {"20.1":{"show":true,"name":"Bore flow"},"11":{"show":true,"name":"Trough","empty":1500,"full":300}}
+// (empty / full: the ultrasonic's distance in mm to the bottom of an empty trough and to the water when full).
+// A key not there yet gets the page's default. Read and written only on the web server task.
+#define MAIN_CARDS_MAX 24
+#define MAIN_CARDS_MAX_JSON 2000
+String mainCardsJson;
+bool mainCardsLoaded = false;
+
+void mainCardsLoad();  // below, after oledScreenSecondsSet()
+String mainCardSet(const String &key, const String *show, const String *name, const String *empty, const String *full);
+
 // RS485 sensors - see "RS485 sensors (Modbus RTU), plug and play" further down
 HardwareSerial rs485(2);
 ModbusSensorBus rs485Bus(rs485, RS485_RX_PIN, RS485_TX_PIN, RS485_DE_PIN);
@@ -290,6 +304,9 @@ public:
         AsyncResponseStream *response = request->beginResponseStream("application/json");
         JsonDocument json;
         rs485Bus.toJson(json.to<JsonObject>());
+        mainCardsLoad();
+        JsonDocument cards;
+        if (!deserializeJson(cards, mainCardsJson)) json["main"] = cards.as<JsonObject>();
         serializeJson(json, *response);
         request->send(response);
       } else if (formName == "GetDisplay") {
@@ -326,6 +343,17 @@ public:
         const char *e = rs485Bus.requestConverterSetting((uint8_t)param(request, "addr").toInt(), (uint8_t)param(request, "t").toInt(),
                                                          q.length() ? q.toFloat() : NAN, full.length() ? full.toFloat() : NAN);
         err = e ? e : "";
+      } else if (formName == "SetMainCard") {
+        // key ("<address>" or "<address>.<terminal>"), and any of show (0 / 1), name, empty, full (mm)
+        String v[4];
+        const String *given[4];
+        const char *names[4] = {"show", "name", "empty", "full"};
+        for (uint8_t k = 0; k < 4; k++) {
+          const AsyncWebParameter *wp = request->getParam(names[k], true);
+          if (wp) v[k] = wp->value();
+          given[k] = wp ? &v[k] : nullptr;
+        }
+        err = mainCardSet(param(request, "key"), given[0], given[1], given[2], given[3]);
       } else if (formName == "CalibrateFlow") {
         // addr, t, action start | stop (with ml) | cancel - CalibrateRemoteFlowStart / Stop; the result is the JSON's calMsg
         String action = param(request, "action");
@@ -2451,6 +2479,59 @@ String oledScreenSecondsSet(const String &value) {
   Preferences p;
   p.begin("gloria", false);
   p.putUChar("screenSec", (uint8_t)v);
+  p.end();
+  return "";
+}
+
+// Main-screen cards (mainCardsJson above)
+void mainCardsLoad() {
+  if (mainCardsLoaded) return;
+  Preferences p;
+  p.begin("gloria", true);
+  mainCardsJson = p.isKey("mainCards") ? p.getString("mainCards", "{}") : String("{}");
+  p.end();
+  mainCardsLoaded = true;
+}
+
+// Only the fields given change; an empty name / empty / full removes that field.
+String mainCardSet(const String &key, const String *show, const String *name, const String *empty, const String *full) {
+  int dot = key.indexOf('.');
+  long addr = (dot < 0 ? key : key.substring(0, dot)).toInt();
+  long term = dot < 0 ? 0 : key.substring(dot + 1).toInt();
+  if (addr < 1 || addr > 247 || (dot >= 0 && (term < 1 || term > 4))) return "Bad card key";
+  if (name && name->length() > 24) return "Name: 24 letters at most";
+  mainCardsLoad();
+  JsonDocument d;
+  if (deserializeJson(d, mainCardsJson) || !d.is<JsonObject>()) d.to<JsonObject>();
+  JsonObject all = d.as<JsonObject>();
+  if (!all[key].is<JsonObject>()) {
+    if (all.size() >= MAIN_CARDS_MAX) return "Too many main-screen cards";
+    all[key].to<JsonObject>();
+  }
+  JsonObject o = all[key].as<JsonObject>();
+  if (show) o["show"] = *show == "1";
+  if (name) {
+    if (name->length()) o["name"] = *name;
+    else o.remove("name");
+  }
+  const String *mm[2] = {empty, full};
+  const char *mmKey[2] = {"empty", "full"};
+  for (uint8_t k = 0; k < 2; k++) {
+    if (!mm[k]) continue;
+    long v = mm[k]->toInt();
+    if (!mm[k]->length()) o.remove(mmKey[k]);
+    else if (v < 30 || v > 10000) return "Distances are 30 to 10000 mm";
+    else o[mmKey[k]] = v;
+  }
+  if (o["empty"].is<long>() && o["full"].is<long>() && o["full"].as<long>() >= o["empty"].as<long>())
+    return "Full must be a shorter distance than empty (the water is closer to the sensor when full)";
+  String out;
+  serializeJson(d, out);
+  if (out.length() > MAIN_CARDS_MAX_JSON) return "Too many main-screen settings";
+  mainCardsJson = out;
+  Preferences p;
+  p.begin("gloria", false);
+  p.putString("mainCards", out);
   p.end();
   return "";
 }

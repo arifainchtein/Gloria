@@ -425,6 +425,7 @@ function refreshScreen() {
     showBattery();
     showSolar();
     showMode();
+    showSoilCards();  // soil probes and the RS485 main-screen cards, straight away (not at the next refresh)
 }
 
 // ---- Power panel (the bolt under the cog) - same layout as Daffodil's, with the Valentino Build 3
@@ -985,7 +986,65 @@ function showSoilCards() {
             (down ? 'not answering' : 'Soil temperature ' + (temp === null ? '-' : fixed(temp, 1) + ' &deg;C')) +
             ' &middot; #' + d.addr + '</span></h5></div>';
     }).join('');
+    html += rs485MainCards(mainShowing);
     $('#gloria-soil-cards').html(html);
+}
+
+// ---- Main-screen cards for the RS485 values (2026-12-07): converter terminals and the ultrasonic, each with a
+// "Show on main screen" checkbox and a name in the S card. Kept on Gloria (sensorsData.main, SetMainCard), keyed
+// "<address>.<terminal>" or "<address>". Not set yet: flow meters, temperature probes and the ultrasonic show,
+// pressure inputs do not (an analog input with nothing connected reads full scale).
+function mainCfg(key, defShow) {
+    var c = (sensorsData && sensorsData.main && sensorsData.main[key]) || {};
+    return {show: c.show === undefined ? defShow : !!c.show, name: c.name || '', empty: c.empty, full: c.full};
+}
+
+function mainCard(title, big, unit, detail, down, visible) {
+    return '<div class="card display-module col-sm-12 col-md-3 col-lg-3 ' + (visible ? 'd-block' : 'd-none') + '" style="margin-bottom:20px;">' +
+        '<div class="d-inline-flex card-header"><h4 style="margin:auto;">' + escapeHtml(title) + '</h4></div>' +
+        '<h1 style="font-size:80px;' + (down ? 'color:#c62828;' : '') + '">' + big + '</h1>' +
+        '<h5 class="card-footer"><span>' + unit + '</span><br><span style="font-size:14px;">' + (down ? 'not answering' : detail) + '</span></h5></div>';
+}
+
+function waterLevel(dist, cfg) {  // {cm, pct} from the ultrasonic's distance and the trough's empty / full distances
+    if (dist === null || !cfg.empty) return null;
+    var cm = Math.max(0, (cfg.empty - dist) / 10);
+    var pct = cfg.full ? Math.max(0, Math.min(100, (cfg.empty - dist) / (cfg.empty - cfg.full) * 100)) : null;
+    return {cm: cm, pct: pct};
+}
+
+function rs485MainCards(visible) {
+    var list = (sensorsData && sensorsData.devices || []).slice().sort(function(a, b) { return a.addr - b.addr; });
+    var h = '';
+    list.forEach(function(s) {
+        var down = s.status === 'missing';
+        if (s.conv) {
+            s.conv.terminals.forEach(function(m) {
+                var t = m.t, key = s.addr + '.' + t;
+                if (m.type === 'flow') {
+                    var cf = mainCfg(key, true);
+                    if (cf.show) h += mainCard(cf.name || 'Flow S' + t, fixed(convValue(s, 'flow' + t), 1), 'L/min',
+                        fixed(convValue(s, 'vol' + t), 0) + ' L since start-up', down, visible);
+                } else if (m.type === 'analog') {
+                    var cp = mainCfg(key, false), p = convValue(s, 'kpa' + t);
+                    if (cp.show) h += mainCard(cp.name || 'Pressure S' + t, fixed(p, 1), 'kPa',
+                        p === null ? '' : fixed(p / 6.895, 2) + ' psi &middot; ' + fixed(p / 9.807, 2) + ' m of water', down, visible);
+                } else if (m.type === 'DS18B20') {
+                    var ct = mainCfg(key, true);
+                    if (ct.show) h += mainCard(ct.name || 'Water Temperature', fixed(convValue(s, 'temp' + t), 1), '&deg;C', 'S' + t, down, visible);
+                }
+            });
+        } else if (s.driver === 'dypa02') {
+            var cu = mainCfg(String(s.addr), true);
+            if (!cu.show) return;
+            var dist = convValue(s, 'dist'), lv = waterLevel(dist, cu);
+            if (lv) h += mainCard(cu.name || 'Water Level', fixed(lv.cm, 0), 'cm of water',
+                (lv.pct === null ? '' : fixed(lv.pct, 0) + '% full &middot; ') + 'sensor ' + fixed(dist / 10, 0) + ' cm above the water', down, visible);
+            else h += mainCard(cu.name || 'Distance to Water', dist === null ? '-' : fixed(dist / 10, 0), 'cm',
+                dist === null ? 'no echo: check the sensor faces the water' : 'set the trough depth under S to see the water level', down, visible);
+        }
+    });
+    return h;
 }
 
 function showSensorsIcon() {
@@ -1048,6 +1107,7 @@ function showSensorsCard() {
             });
             h += '</table>';
         }
+        if (s.driver === 'dypa02') h += ultrasonicSettings(s);
         if (s.driver === 'unknown') {
             h += '<div style="font-size:13px;margin-top:4px;">Not a known model yet. '
                 + (s.fn ? 'Function ' + s.fn + ', registers from 0: <code>' + s.raw.join(' ') + '</code>. Change what it measures and watch which register moves; '
@@ -1135,11 +1195,56 @@ function converterBlock(s, calMsg) {
         } else {
             h += '<div style="' + box + 'color:#6c757d;"><b>S' + t + '</b> not fitted on this board</div>';
         }
+        if (m.type === 'flow' || m.type === 'analog' || m.type === 'DS18B20')
+            h = h.replace(/<\/div>$/, mainSettings(a + '.' + t, mainCfg(a + '.' + t, m.type !== 'analog'),
+                m.type === 'flow' ? 'Flow S' + t : m.type === 'analog' ? 'Pressure S' + t : 'Water Temperature') + '</div>');
     });
     h += '<div style="font-size:12px;color:#6c757d;margin-top:6px;">What each terminal is comes from the board\'s switches 1-4 and jumpers: '
         + 'ON + jumper on = flow meter or temperature probe, OFF + jumper off = pressure sensor.</div>';
     return h;
 }
+
+function mainSettings(key, cfg, defName) {
+    var k = ' data-key="' + key + '"';
+    return '<div style="margin-top:4px;font-size:13px;"><label style="margin-right:8px;"><input class="main-show" type="checkbox"' + k + (cfg.show ? ' checked' : '')
+        + '> Show on main screen</label> as <input class="main-name" type="text" maxlength="24"' + k + ' value="' + escapeHtml(cfg.name)
+        + '" placeholder="' + escapeHtml(defName) + '" style="width:130px;"> <button class="btn btn-outline-primary btn-sm main-name-save"' + k + ' type="button">Save</button></div>';
+}
+
+function ultrasonicSettings(s) {
+    var key = String(s.addr), cfg = mainCfg(key, true), k = ' data-key="' + key + '"';
+    var dist = convValue(s, 'dist'), lv = waterLevel(dist, cfg);
+    return '<div style="border-top:1px solid #dee2e6;margin-top:6px;padding-top:6px;font-size:13px;">'
+        + (lv ? '<b>Water level ' + fixed(lv.cm, 0) + ' cm' + (lv.pct === null ? '' : ' (' + fixed(lv.pct, 0) + '% full)') + '</b><br>' : '')
+        + 'Trough, measured from the sensor:<br>'
+        + 'to the bottom when empty <input class="main-empty" type="number" min="30" max="10000"' + k + ' value="' + (cfg.empty || '') + '" style="width:80px;"> mm'
+        + (dist !== null ? ' <button class="btn btn-link btn-sm main-empty-now"' + k + ' data-dist="' + dist + '" type="button" style="padding:0;font-size:13px;">use now (' + dist + ')</button>' : '') + '<br>'
+        + 'to the water when full <input class="main-full" type="number" min="30" max="10000"' + k + ' value="' + (cfg.full || '') + '" style="width:80px;"> mm'
+        + (dist !== null ? ' <button class="btn btn-link btn-sm main-full-now"' + k + ' data-dist="' + dist + '" type="button" style="padding:0;font-size:13px;">use now (' + dist + ')</button>' : '')
+        + ' <button class="btn btn-outline-primary btn-sm main-trough-save"' + k + ' type="button">Save</button>'
+        + '<div style="color:#6c757d;">Empty alone gives the water depth; full as well gives % full. The sensor cannot see closer than 3 cm.</div>'
+        + mainSettings(key, cfg, lv || cfg.empty ? 'Water Level' : 'Distance to Water') + '</div>';
+}
+
+function mainField(cls, key) { return $('#sensors-list .' + cls + '[data-key="' + key + '"]'); }
+
+$(document).on('change input', '.main-name, .main-empty, .main-full', function() { $(this).addClass('conv-dirty'); });
+$(document).on('change', '.main-show', function() {
+    convPost({formName: 'SetMainCard', key: $(this).data('key'), show: $(this).is(':checked') ? 1 : 0},
+        $(this).is(':checked') ? 'Shown on the main screen' : 'Taken off the main screen');
+});
+$(document).on('click', '.main-name-save', function() {
+    var key = String($(this).data('key'));
+    convPost({formName: 'SetMainCard', key: key, name: mainField('main-name', key).val().trim()}, 'Name saved');
+});
+$(document).on('click', '.main-empty-now, .main-full-now', function() {
+    var key = String($(this).data('key'));
+    mainField($(this).hasClass('main-empty-now') ? 'main-empty' : 'main-full', key).val($(this).data('dist')).addClass('conv-dirty');
+});
+$(document).on('click', '.main-trough-save', function() {
+    var key = String($(this).data('key'));
+    convPost({formName: 'SetMainCard', key: key, empty: mainField('main-empty', key).val(), full: mainField('main-full', key).val()}, 'Trough saved');
+});
 
 function convPost(data, okText) {
     $('#sensors-list .conv-dirty').removeClass('conv-dirty');
@@ -1181,13 +1286,14 @@ $(document).on('click', '.conv-cal-cancel', function() {
 });
 
 $(document).on('click', '#sensors-info-icon', function() {
+    if (!$('#sensors-info').hasClass('d-none')) { refreshScreen(); return; }  // S again: back to the main screen
     stopPowerInfo();
     $('.display-module').removeClass('d-block').addClass('d-none');
     $('#sensors-info').removeClass('d-none').addClass('d-block');
     $('#sensors-message').html('');
     loadSensors(showSensorsCard);
 });
-$(document).on('click', '#sensors-info-close', function() { refreshScreen(); });
+$(document).on('click', '#sensors-info-close, #sensors-info-close-top', function() { refreshScreen(); });
 $(document).on('click', '#sensors-scan', function() { sensorsPost({formName: 'ScanSensors', full: 0}, 'Quick scan started'); });
 $(document).on('click', '#sensors-full-scan', function() { sensorsPost({formName: 'ScanSensors', full: 1}, 'Full scan started (about 2 minutes)'); });
 $(document).on('change', '#sensors-auto-address', function() {
