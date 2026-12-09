@@ -94,7 +94,7 @@
 // ============================================================
 // Firmware version, shown on the OLED splash at boot and printed on serial. Matches the factory's release number
 // (Release v<N> commits, GitHub release <N>): bump it before each export. v5 was the last release before this was added.
-#define FIRMWARE_VERSION 9
+#define FIRMWARE_VERSION 15
 
 #define LED_DATA_PIN 16        // WS2812B chain data through R9 330
 #define PUMP_RELAY_PIN 17      // Q3 gate; HIGH = relay on = pump allowed to run (NC opens). Only closes if SW1 is closed
@@ -1201,7 +1201,16 @@ int pumpOpIndex(const char *op) {
 void heardRecord(uint8_t type, const char *name, size_t nameLen, const void *data, size_t len) {
   char n[HEARD_NAME_LEN];
   size_t k = 0;
-  for (; k < nameLen && k < HEARD_NAME_LEN - 1 && name[k]; k++) n[k] = name[k];
+  for (; k < nameLen && k < HEARD_NAME_LEN - 1 && name[k]; k++) {
+    // 2026-12-10: a corrupted packet got past the TOTP code and the 1-byte XOR checksum on DamPump and left
+    // "[|q\xf7\xf6\x01?her" in this list. The raw 0x01 made GetPumpData invalid JSON, so the page showed no
+    // Pump / Flow / Volume cards. A real device name is printable ASCII: anything else is a bad packet, dropped.
+    if ((uint8_t)name[k] < 0x20 || (uint8_t)name[k] > 0x7e) {
+      if (debug) Serial.println(" pump rule: packet ignored, device name not printable (corrupted)");
+      return;
+    }
+    n[k] = name[k];
+  }
   n[k] = 0;
   while (k > 0 && n[k - 1] == ' ') n[--k] = 0;
   if (!n[0]) return;  // no name: the rule could never refer to it
