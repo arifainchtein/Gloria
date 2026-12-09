@@ -265,8 +265,8 @@ String oledScreenSecondsSet(const String &value);  // below, with the OLED scree
 
 // Main-screen cards for RS485 values (2026-12-07, Ari: once configured the converter's terminals and the
 // ultrasonic must show on the main screen, chosen with a "Show on main screen" checkbox). Kept as one JSON object
-// in Preferences "gloria"/"mainCards", keyed "<address>.<terminal>" for a converter terminal and "<address>" for a
-// sensor: {"20.1":{"show":true,"name":"Bore flow"},"11":{"show":true,"name":"Trough","empty":1500,"full":300}}
+// in Preferences "gloria"/"mainCards", keyed "<address>.<terminal>" for a converter terminal, "<address>" for a
+// sensor and "flow" for Gloria's own flow meter on GPIO23 (2026-12-09): {"20.1":{"show":true,"name":"Bore flow"},"11":{"show":true,"name":"Trough","empty":1500,"full":300}}
 // (empty / full: the ultrasonic's distance in mm to the bottom of an empty trough and to the water when full).
 // A key not there yet gets the page's default. Read and written only on the web server task.
 #define MAIN_CARDS_MAX 24
@@ -276,6 +276,10 @@ bool mainCardsLoaded = false;
 
 void mainCardsLoad();  // below, after oledScreenSecondsSet()
 String mainCardSet(const String &key, const String *show, const String *name, const String *empty, const String *full);
+// Gloria's own flow meter (GPIO23), the cog on the Flow card (2026-12-09) - below, after updateFlow()
+String flowWebSetQ(const String &q);
+String flowWebCalibrate(const String &action, const String &litres);
+extern volatile bool flowTotalResetPending;  // the Volume card's Reset, applied by loop()
 
 // RS485 sensors - see "RS485 sensors (Modbus RTU), plug and play" further down
 HardwareSerial rs485(2);
@@ -354,6 +358,16 @@ public:
           given[k] = wp ? &v[k] : nullptr;
         }
         err = mainCardSet(param(request, "key"), given[0], given[1], given[2], given[3]);
+      } else if (formName == "SetFlowQ") {
+        // Gloria's own flow meter: q (pulses/s per L/min). Only the reading changes (the no-flow protection looks
+        // for any pulse), so no authenticator code - the same as the converter's flow meters.
+        err = flowWebSetQ(param(request, "q"));
+      } else if (formName == "ResetFlowTotal") {  // the Volume card's Reset; loop() applies it
+        flowTotalResetPending = true;
+        err = "";
+      } else if (formName == "CalibrateGloriaFlow") {
+        // action start | stop (with litres) | cancel; the outcome is GetPumpData's status.calMsg
+        err = flowWebCalibrate(param(request, "action"), param(request, "litres"));
       } else if (formName == "CalibrateFlow") {
         // addr, t, action start | stop (with ml) | cancel - CalibrateRemoteFlowStart / Stop; the result is the JSON's calMsg
         String action = param(request, "action");
@@ -1085,7 +1099,28 @@ void IRAM_ATTR flowPulseISR() {
   flowPulses++;
 }
 float flowRateLpm = 0;      // over the last second
-float flowTotalLitres = 0;  // since boot
+// Litres since the Volume card's Reset (2026-12-09, as Daffodil's Volume card for Pool / PipeSplit; until then since
+// boot). Kept in Preferences "gloria"/"flowTotal" every 10 min while it grows, at a Reset and before a COMMA sleep, so
+// a restart loses at most 10 minutes; "flowSince" = the Reset's time (epoch s as langleyData.secondsTime, 0 = unknown).
+float flowTotalLitres = 0;
+uint32_t flowTotalSince = 0;
+volatile bool flowTotalResetPending = false;
+#define FLOW_TOTAL_SAVE_MS 600000UL
+void flowTotalSave();
+bool rtcLostPower();
+
+// Bucket calibration (2026-12-09, the cog on the web page's Flow card; CalibrateFlowStart / Stop on serial). Start
+// notes the pulse count; Stop, with the litres caught, gives q = pulses / (60 x litres). The flow rate drops out, so
+// a solar pump's changing flow does not matter. The new q goes through flowQPending to loop(), which saves the rule.
+volatile bool flowCalActive = false;
+volatile uint32_t flowCalStartPulses = 0;
+volatile uint32_t flowCalStartMs = 0;
+char flowCalMsg[96] = "";
+volatile bool flowQPendingSet = false;
+volatile float flowQPending = 0;
+#define FLOW_Q_MIN 0.01f
+#define FLOW_Q_MAX 1000.0f
+#define FLOW_CAL_MIN_PULSES 20
 
 PumpRule pumpRule;
 Preferences gloriaPrefs;
@@ -1394,6 +1429,89 @@ void updateFlow() {
   if (sec <= 0 || pumpRule.qfactor <= 0) return;
   flowRateLpm = (d / sec) / pumpRule.qfactor;
   flowTotalLitres += d / (pumpRule.qfactor * 60.0f);
+  static uint32_t lastSaveMs = 0;
+  static float lastSaved = -1;
+  if (now - lastSaveMs >= FLOW_TOTAL_SAVE_MS) {
+    lastSaveMs = now;
+    if (lastSaved < 0) lastSaved = flowTotalLitres;  // the first pass only notes what was loaded
+    else if (flowTotalLitres != lastSaved) {
+      flowTotalSave();
+      lastSaved = flowTotalLitres;
+    }
+  }
+}
+
+void flowTotalLoad() {
+  gloriaPrefs.begin("gloria", true);
+  flowTotalLitres = gloriaPrefs.getFloat("flowTotal", 0);
+  flowTotalSince = gloriaPrefs.getUInt("flowSince", 0);
+  gloriaPrefs.end();
+  if (!(flowTotalLitres >= 0)) flowTotalLitres = 0;
+}
+
+void flowTotalSave() {
+  gloriaPrefs.begin("gloria", false);
+  gloriaPrefs.putFloat("flowTotal", flowTotalLitres);
+  gloriaPrefs.putUInt("flowSince", flowTotalSince);
+  gloriaPrefs.end();
+}
+
+// loop(): the Volume card's Reset (ResetFlowTotal) or the serial command
+void flowTotalReset() {
+  flowTotalLitres = 0;
+  flowTotalSince = rtcLostPower() ? 0 : (uint32_t)langleyData.secondsTime;
+  flowTotalSave();
+  if (debug) Serial.println("Flow total reset to 0");
+}
+
+// The q factor that will be in use: a pending one (web page / serial, not applied by loop() yet) or the rule's
+float flowQNow() {
+  return flowQPendingSet ? flowQPending : pumpRule.qfactor;
+}
+
+String flowSetQ(float q) {
+  if (!(q >= FLOW_Q_MIN && q <= FLOW_Q_MAX)) return "q must be 0.01 to 1000";
+  portENTER_CRITICAL(&pumpRuleMux);
+  flowQPending = q;
+  flowQPendingSet = true;
+  portEXIT_CRITICAL(&pumpRuleMux);
+  return "";
+}
+
+String flowWebSetQ(const String &q) {
+  return q.length() ? flowSetQ(q.toFloat()) : String("Enter the q factor");
+}
+
+// start | stop (litres caught) | cancel. "" when done, else what is wrong (a failed stop keeps the calibration going).
+String flowWebCalibrate(const String &action, const String &litresText) {
+  if (action == "start") {
+    flowCalStartPulses = flowPulses;
+    flowCalStartMs = millis();
+    flowCalActive = true;
+    flowCalMsg[0] = 0;
+    return "";
+  }
+  if (action == "cancel") {
+    flowCalActive = false;
+    return "";
+  }
+  if (action != "stop") return "Unknown action";
+  if (!flowCalActive) return "No calibration running: press Start first";
+  float litres = litresText.toFloat();
+  if (!(litres > 0)) return "Enter how many litres went into the bucket";
+  uint32_t pulses = flowPulses - flowCalStartPulses;
+  uint32_t sec = (millis() - flowCalStartMs) / 1000;
+  if (pulses < FLOW_CAL_MIN_PULSES)
+    return "Only " + String(pulses) + " pulses counted: check the meter (J6 pin 1, JP2 closed) and run more water";
+  float q = pulses / (60.0f * litres);
+  float was = flowQNow();
+  String e = flowSetQ(q);
+  if (e.length()) return "q would be " + String(q, 3) + ": " + e + ". Check the litres.";
+  flowCalActive = false;
+  snprintf(flowCalMsg, sizeof(flowCalMsg), "%.2f L, %lu pulses in %lu s: q %.3f (was %.3f)", litres, (unsigned long)pulses,
+           (unsigned long)sec, q, was);
+  if (debug) Serial.printf("Flow meter calibrated: %s\n", flowCalMsg);
+  return "";
 }
 
 // ---- RS485 sensors (Modbus RTU), plug and play (2026-11-25) ----
@@ -1578,6 +1696,15 @@ void fillPumpData(JsonDocument &json) {
   st["onSec"] = pumpRelayOn ? (millis() - pumpOnSinceMs) / 1000 : 0;
   st["flow"] = flowRateLpm;
   st["total"] = flowTotalLitres;
+  st["totalSince"] = flowTotalSince;  // the Volume card's last Reset, epoch s (0 = not known)
+  st["pulses"] = (uint32_t)flowPulses;  // since boot
+  st["q"] = flowQNow();
+  if (flowCalActive) {
+    JsonObject cal = st["cal"].to<JsonObject>();
+    cal["pulses"] = (uint32_t)(flowPulses - flowCalStartPulses);
+    cal["sec"] = (uint32_t)((millis() - flowCalStartMs) / 1000);
+  }
+  if (flowCalMsg[0]) st["calMsg"] = flowCalMsg;
   st["stale"] = pumpDataStale;
   st["fault"] = pumpDryRunFault;
   st["sw1"] = foundSw1Sense ? (emergencyClosed ? "closed" : "open") : "n/a";
@@ -1651,6 +1778,21 @@ void pumpApplyWebChanges() {
     gloriaPrefs.putString("rule", pumpRuleToJson(pumpRule));
     gloriaPrefs.end();
     if (debug) Serial.println("Pump rule set from the web page: " + pumpRuleToJson(pumpRule));
+  }
+  if (flowQPendingSet) {  // after the rule, so a q set at the same time is not lost to the rule's own
+    portENTER_CRITICAL(&pumpRuleMux);
+    float q = flowQPending;
+    flowQPendingSet = false;
+    portEXIT_CRITICAL(&pumpRuleMux);
+    pumpRule.qfactor = q;
+    gloriaPrefs.begin("gloria", false);
+    gloriaPrefs.putString("rule", pumpRuleToJson(pumpRule));
+    gloriaPrefs.end();
+    if (debug) Serial.printf("Flow meter q set to %.3f\n", q);
+  }
+  if (flowTotalResetPending) {
+    flowTotalResetPending = false;
+    flowTotalReset();
   }
   if (pumpFaultClearPending) {
     pumpFaultClearPending = false;
@@ -2495,10 +2637,12 @@ void mainCardsLoad() {
 
 // Only the fields given change; an empty name / empty / full removes that field.
 String mainCardSet(const String &key, const String *show, const String *name, const String *empty, const String *full) {
-  int dot = key.indexOf('.');
-  long addr = (dot < 0 ? key : key.substring(0, dot)).toInt();
-  long term = dot < 0 ? 0 : key.substring(dot + 1).toInt();
-  if (addr < 1 || addr > 247 || (dot >= 0 && (term < 1 || term > 4))) return "Bad card key";
+  if (key != "flow") {  // "flow" = Gloria's own flow meter
+    int dot = key.indexOf('.');
+    long addr = (dot < 0 ? key : key.substring(0, dot)).toInt();
+    long term = dot < 0 ? 0 : key.substring(dot + 1).toInt();
+    if (addr < 1 || addr > 247 || (dot >= 0 && (term < 1 || term > 4))) return "Bad card key";
+  }
   if (name && name->length() > 24) return "Name: 24 letters at most";
   mainCardsLoad();
   JsonDocument d;
@@ -2744,8 +2888,9 @@ void updateDisplays() {
 //   5 RS485 sensors: off = none found, green = all answering, red = one is missing
 //   6 main switch SW1 (Ari, 2026-11-27): yellow = OFF (pump will not run), green = on, off = cannot be read
 //   7 pump mode: green = AUTO, blue = MANUAL
-//   8 pump: off = not running, green = running, red flashing = stopped for no flow (blinkPumpFaultLed())
-//   all yellow: AUTO could run but a device the rule uses is stale - pump off
+//   8 pump: off = not running, green = running, yellow = AUTO could run but a device the rule uses is not heard
+//     (data stale, pump off), red flashing = stopped for no flow (blinkPumpFaultLed())
+//   (Ari, 2026-12-07: stale data had turned all nine yellow, hiding what the others show - now only LED 8)
 //   8 flashing red: pump stopped for no flow - press START to clear. The other LEDs keep showing their own status
 //   (Ari, 2026-11-27: LED 7 had turned red in a fault and no longer said AUTO / MANUAL)
 // deviceviews-detail.js (gloriaLedRow) shows the same colours on the Gloria card - keep the two in step.
@@ -2760,12 +2905,6 @@ void updateStatusLed() {
   bool isCloudy = (langleyData.operatingStatus == OPERATING_STATUS_CLOUDY);
   bool cloudySkip = isCloudy && !cloudyLedCycleOn;
   if (isCloudy) cloudyLedCycleOn = !cloudyLedCycleOn;
-
-  if (pumpDataStale) {
-    fill_solid(statusLeds, NUM_STATUS_LEDS, CRGB(255, 200, 0));
-    showStatusLeds(cloudySkip);
-    return;
-  }
 
   fill_solid(statusLeds, NUM_STATUS_LEDS, CRGB::Black);
   uint8_t wifi = wifiStatusCode();
@@ -2784,6 +2923,7 @@ void updateStatusLed() {
   if (rs485Bus.deviceCount()) statusLeds[5] = rs485Bus.anyMissing() ? CRGB::Red : CRGB::Green;
   if (foundSw1Sense) statusLeds[6] = emergencyClosed ? CRGB::Green : CRGB(255, 200, 0);
   statusLeds[7] = autoMode() ? CRGB::Green : CRGB::Blue;
+  if (pumpDataStale) statusLeds[8] = CRGB(255, 200, 0);
   if (pumpRelayOn) statusLeds[8] = CRGB::Green;
   if (pumpDryRunFault) statusLeds[8] = CRGB::Red;  // flashes: showStatusLeds / blinkPumpFaultLed
   showStatusLeds(cloudySkip);
@@ -2799,19 +2939,19 @@ void showStatusLeds(bool cloudySkip) {
     FastLED.clear(true);
     return;
   }
-  if (pumpDryRunFault && !pumpDataStale && !pumpFaultBlinkOn) statusLeds[8] = CRGB::Black;
+  if (pumpDryRunFault && !pumpFaultBlinkOn) statusLeds[8] = CRGB::Black;
   ledsShow();
 }
 
 // LED 8 flashes red (500 ms on, 500 ms off) while the no-flow fault is latched. Called every loop(); leaves the
-// LEDs alone when updateStatusLed() keeps them off or all yellow.
+// LEDs alone when updateStatusLed() keeps them off.
 void blinkPumpFaultLed() {
   static uint32_t lastToggleMs = 0;
   if (!pumpDryRunFault || millis() - lastToggleMs < 500) return;
   lastToggleMs = millis();
   pumpFaultBlinkOn = !pumpFaultBlinkOn;
   uint8_t op = langleyData.operatingStatus;
-  if (op == OPERATING_STATUS_COMMA || op == OPERATING_STATUS_NO_LED || op == OPERATING_STATUS_CLOUDY || pumpDataStale) return;
+  if (op == OPERATING_STATUS_COMMA || op == OPERATING_STATUS_NO_LED || op == OPERATING_STATUS_CLOUDY) return;
   statusLeds[8] = pumpFaultBlinkOn ? CRGB::Red : CRGB::Black;
   ledsShow();
 }
@@ -3376,6 +3516,7 @@ void setup() {
 
   // ---- Pump rule and flow meter ----
   pumpRuleLoad();
+  flowTotalLoad();
   oledScreenSecondsLoad();
   if (debug) Serial.println("Pump rule: " + pumpRuleToJson(pumpRule));
   // Only one function so far (0000x); an unassigned position still runs it, so the no-flow protection keeps its meter
@@ -3452,6 +3593,7 @@ void goToSleep() {
   // Only on-demand WiFi ending, or the serial goToSleep command, gets here with WiFi up - take it
   // down before the final LoRa send so it can't load the rail during TX (same as Daffodil)
   if (wifiRunning) stopWifi();
+  flowTotalSave();  // deep sleep loses RAM: keep the litres counted since the last 10-minute save
   readSensorData();
 
   bool isComma = (langleyData.operatingStatus == OPERATING_STATUS_COMMA);
@@ -3644,6 +3786,11 @@ void loop() {
                                 langleyData.operatingStatus == OPERATING_STATUS_CLOUDY ||
                                 langleyData.operatingStatus == OPERATING_STATUS_NO_LED);
       bool awakeWindowElapsed = millis() >= (uint32_t)AWAKE_WINDOW_SECONDS * 1000UL;
+      // The LEDs and OLED follow the operating mode alone (2026-12-09): dark in SLEEP / CLOUDY / NO_LED (night, low
+      // light, low battery). Until then AUTO, a running pump or WiFi on demand cleared the duty-cycle status before
+      // the dark decision, so a unit in AUTO stayed lit all night and NO_LED never blanked them. Those now only keep
+      // the FULL_MODE send rate (darkSlowSend below).
+      bool darkByMode = isDutyCycleStatus && !isComma;
       // WiFi on demand keeps it awake. Its floor is above sleepingVoltage(), so a low battery
       // still sleeps, and COMMA always does.
       if (wifiOnDemandAllowed()) isDutyCycleStatus = false;
@@ -3655,11 +3802,10 @@ void loop() {
       // stay awake with the LEDs and OLED off, sending every dutyCycleSeconds() as it would have asleep.
       // Not shieldPower: the OLED is on the I2C bus, and unpowered it would drag SDA/SCL down.
       bool darkBefore = awakeDark;
-      awakeDark = false;
-      if (isDutyCycleStatus && !isComma) {
-        isDutyCycleStatus = false;
-        awakeDark = true;
-      }
+      awakeDark = darkByMode;
+      // sends every dutyCycleSeconds() as it would have asleep, unless AUTO / pump / WiFi on demand cleared it above
+      bool darkSlowSend = isDutyCycleStatus && !isComma;
+      if (darkSlowSend) isDutyCycleStatus = false;
       relayDark = awakeDark && relay.on;
       if (awakeDark != darkBefore) {
         if (foundOled && shieldPowered) {
@@ -3669,7 +3815,7 @@ void loop() {
         if (awakeDark) FastLED.clear(true);
       }
       static uint32_t darkSentMs = 0;
-      if (!awakeDark) darkSentMs = 0;
+      if (!darkSlowSend) darkSentMs = 0;
 
       bool sendNow = false;
       if (isComma) {
@@ -3678,7 +3824,7 @@ void loop() {
         goToSleep();
       } else if (isDutyCycleStatus && awakeWindowElapsed) {
         goToSleep();
-      } else if (awakeDark) {
+      } else if (darkSlowSend) {
         if (darkSentMs == 0 || millis() - darkSentMs >= (uint32_t)dutyCycleSeconds() * 1000UL) {
           darkSentMs = millis();
           sendNow = true;
@@ -3791,6 +3937,21 @@ void loop() {
                                                        flowQ ? x : NAN, flowQ ? NAN : x);
       if (e) Serial.printf("Failure-%s %s\n", flowQ ? "SetRemoteFlowQ" : "SetRemotePressureRange", e);
       else Serial.printf("Ok-%s %.3f\n", flowQ ? "SetRemoteFlowQ" : "SetRemotePressureRange", x);
+    } else if (command.startsWith("ResetFlowTotal")) {
+      flowTotalReset();
+      Serial.println(F("Ok-ResetFlowTotal"));
+    } else if (command.startsWith("SetFlowQ")) {
+      // SetFlowQ#<q>: Gloria's own flow meter on GPIO23, pulses/s per L/min
+      String e = flowWebSetQ(generalFunctions.getValue(command, '#', 1));
+      if (e.length()) Serial.printf("Failure-SetFlowQ %s\n", e.c_str());
+      else Serial.printf("Ok-SetFlowQ %.3f\n", flowQNow());
+    } else if (command.startsWith("CalibrateFlowStart") || command.startsWith("CalibrateFlowStop") || command.startsWith("CalibrateFlowCancel")) {
+      // Gloria's own flow meter: CalibrateFlowStart, run water into a bucket, CalibrateFlowStop#<litres>; CalibrateFlowCancel
+      const char *action = command.startsWith("CalibrateFlowStart") ? "start" : command.startsWith("CalibrateFlowStop") ? "stop" : "cancel";
+      String e = flowWebCalibrate(action, generalFunctions.getValue(command, '#', 1));
+      if (e.length()) Serial.printf("Failure-CalibrateFlow %s\n", e.c_str());
+      else if (!strcmp(action, "stop")) Serial.printf("Ok-CalibrateFlowStop %s\n", flowCalMsg);
+      else Serial.printf("Ok-CalibrateFlow %s\n", action);
     } else if (command.startsWith("CalibrateRemoteFlowStart") || command.startsWith("CalibrateRemoteFlowStop")) {
       // CalibrateRemoteFlowStart#<address>#<terminal 1-4>, CalibrateRemoteFlowStop#<address>#<terminal>#<mL>
       bool stop = command.startsWith("CalibrateRemoteFlowStop");

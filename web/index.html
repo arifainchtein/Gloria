@@ -124,7 +124,7 @@
                     <div class="input-group input-group-sm" style="margin-bottom:6px;"><span class="input-group-text">Stop if no flow after</span><input class="form-control" type="number" id="pump-dryrun" min="2" max="255" step="1"><span class="input-group-text">s</span></div>
                     <div class="input-group input-group-sm" style="margin-bottom:6px;"><span class="input-group-text">MANUAL: stop after</span><input class="form-control" type="number" id="pump-manualmin" min="1" step="1"><span class="input-group-text">min</span></div>
                     <div class="input-group input-group-sm" style="margin-bottom:6px;"><span class="input-group-text">MANUAL: stop below</span><input class="form-control" type="number" id="pump-manualminv" min="9" max="15" step="0.1"><span class="input-group-text">V battery</span></div>
-                    <div class="input-group input-group-sm" style="margin-bottom:6px;"><span class="input-group-text">Flow meter</span><input class="form-control" type="number" id="pump-qfactor" min="0.01" step="0.01"><span class="input-group-text">pulses/s per L/min</span></div>
+                    <div style="font-size:12px;color:#6c757d;margin-bottom:6px;">The flow meter (its size and calibration) is set with the cog on the Flow card.</div>
                     <div class="input-group input-group-sm" style="margin-bottom:6px;"><span class="input-group-text">AUTO is the switch position with the pin</span><select class="form-select" id="pump-autowhenlow"><option value="0">HIGH</option><option value="1">LOW</option></select></div>
                     <h6 class="pw-section">Devices heard</h6>
                     <div id="pump-devices" style="font-size:13px;"></div>
@@ -146,6 +146,7 @@
                     <h6 style="font-size:24px;text-align:center;position:relative;">RS485 sensors<button class="btn btn-link" id="sensors-info-close-top" type="button" title="Back to the main screen" style="position:absolute;right:0;top:-6px;font-size:24px;text-decoration:none;color:#6c757d;">&times;</button></h6>
                     <div id="sensors-status" style="font-size:14px;margin-bottom:8px;"></div>
                     <div id="sensors-list"></div>
+                    <div style="border-top:1px solid #dee2e6;margin-top:6px;padding-top:6px;font-size:14px;"><b>Gloria's own flow meter</b> (J6 pin 1) <button class="btn btn-link btn-sm" id="flow-info-from-sensors" type="button" style="padding:0;">settings</button></div>
                     <h6 class="pw-section">Settings</h6>
                     <div class="form-check" style="margin-bottom:6px;"><input class="form-check-input" type="checkbox" id="sensors-auto-address"><label class="form-check-label" for="sensors-auto-address">Move each new sensor off its factory address, so the next one of the same model can be plugged in</label></div>
                     <p class="form-text">Plug sensors in one at a time and wait for each to show here. A model the firmware does not know yet is not moved by itself: use Change address before plugging in the next one that may share its factory address. A quick scan runs every minute; a full scan checks every address (about 2 minutes).</p>
@@ -154,6 +155,40 @@
                     <button class="btn btn-primary" id="sensors-scan" type="button" style="margin-right:10px;">Scan now</button>
                     <button class="btn btn-outline-primary" id="sensors-full-scan" type="button" style="margin-right:10px;">Full scan</button>
                     <button class="btn btn-success" id="sensors-info-close" type="button">Close</button>
+                </div>
+            </div>
+            <!-- Gloria's own flow meter on J6 pin 1 / GPIO23 (2026-12-09) - the cog on the Flow card. -->
+            <div id="flow-info" class="col-sm-12 col-md-6 col-lg-6 card display-module d-none" style="margin-bottom:10px;">
+                <div class="card-body" style="padding:10px;text-align:left;font-size:14px;">
+                    <h6 style="font-size:24px;text-align:center;position:relative;">Flow meter<button class="btn btn-link" id="flow-info-close-top" type="button" title="Back to the main screen" style="position:absolute;right:0;top:-6px;font-size:24px;text-decoration:none;color:#6c757d;">&times;</button></h6>
+                    <div style="text-align:center;margin-bottom:6px;"><span id="flow-now" style="font-size:32px;font-weight:bold;">-</span> L/min</div>
+                    <div id="flow-detail" style="font-size:12px;color:#6c757d;text-align:center;margin-bottom:8px;"></div>
+                    <h6 class="pw-section">Meter</h6>
+                    <div>Meter <select id="flow-meter" style="font-size:13px;"></select>
+                        q <input id="flow-q" type="number" step="0.001" min="0.01" style="width:80px;">
+                        <button class="btn btn-outline-primary btn-sm" id="flow-q-save" type="button">Save</button></div>
+                    <div style="font-size:12px;color:#6c757d;">q = pulses per second at 1 L/min (pulses per litre / 60). On J6 pin 1 with JP2 closed; the meter's power comes from J7.</div>
+                    <h6 class="pw-section">Calibrate with a bucket</h6>
+                    <div id="flow-cal-idle">
+                        1. Have a bucket or container you can measure (10 litres or more is best).<br>
+                        2. Press Start, then let the pump fill the bucket. The flow can change while it runs (a solar pump is fine): only the pulses are counted.<br>
+                        3. Stop the water, measure what is in the bucket, enter it and press Finish.<br>
+                        <button class="btn btn-primary btn-sm" id="flow-cal-start" type="button" style="margin-top:4px;">Start</button>
+                    </div>
+                    <div id="flow-cal-running" style="display:none;padding:6px;border:1px solid #f9a825;border-radius:4px;background:#fffde7;">
+                        <b>Calibrating:</b> <span id="flow-cal-count"></span><br>
+                        When the bucket is filled, stop the water, measure it and enter it here:<br>
+                        <input id="flow-cal-litres" type="number" min="0.1" step="0.1" style="width:90px;"> litres
+                        <button class="btn btn-primary btn-sm" id="flow-cal-finish" type="button">Finish</button>
+                        <button class="btn btn-link btn-sm" id="flow-cal-cancel" type="button">Cancel</button>
+                    </div>
+                    <div id="flow-cal-msg" style="font-size:12px;color:#6c757d;margin-top:4px;"></div>
+                    <h6 class="pw-section">Main screen</h6>
+                    <div><label style="margin-right:8px;"><input id="flow-show" type="checkbox"> Show on main screen</label> as
+                        <input id="flow-name" type="text" maxlength="24" placeholder="Flow" style="width:130px;">
+                        <button class="btn btn-outline-primary btn-sm" id="flow-name-save" type="button">Save</button></div>
+                    <div id="flow-message" style="min-height:1.2em;margin-top:8px;"></div>
+                    <button class="btn btn-success" id="flow-info-close" type="button">Close</button>
                 </div>
             </div>
             <div id="wifi-info" class="col-sm-12 col-md-3 col-lg-3 card display-module" style="margin-bottom:10px;">
@@ -184,9 +219,16 @@
                 <h5 class="card-footer"><span id="gloria-pump-mode"></span><br><span id="gloria-pump-detail" style="font-size:14px;"></span></h5>
             </div>
             <div id="gloria-flow" class="card display-module col-sm-12 col-md-3 col-lg-3 d-none" style="margin-bottom:20px;">
-                <div class="d-inline-flex card-header"><h4 style="margin:auto;">Flow</h4></div>
+                <div class="d-inline-flex card-header" style="position:relative;"><h4 id="gloria-flow-title" style="margin:auto;">Flow</h4><a id="flow-info-icon" href="#" title="Flow meter settings" style="position:absolute;right:10px;top:8px;"><i class="fas fa-cog text-primary" style="font-size:20px;"></i></a></div>
                 <h1 id="gloria-flow-value" style="font-size:80px;">0</h1>
                 <h5 class="card-footer"><span>L/min</span><br><span id="gloria-flow-detail" style="font-size:14px;"></span></h5>
+            </div>
+            <!-- Volume through Gloria's flow meter since the last Reset (2026-12-09, as Daffodil's Volume card) -->
+            <div id="gloria-volume" class="card display-module col-sm-12 col-md-3 col-lg-3 d-none" style="margin-bottom:20px;">
+                <div class="d-inline-flex card-header"><h4 id="gloria-volume-title" style="margin:auto;">Volume</h4></div>
+                <h1 id="gloria-volume-value" style="font-size:80px;">0</h1>
+                <h5 class="card-footer"><span>litres</span><br><span id="gloria-volume-detail" style="font-size:14px;"></span></h5>
+                <button id="gloria-volume-reset" class="btn btn-outline-secondary btn-sm" type="button" style="margin:0 auto 10px auto">Reset</button>
             </div>
             <div id="langley-battery" class="card display-module col-sm-12 col-md-3 col-lg-3 d-none" style="margin-bottom:20px;">
                 <div class="d-inline-flex card-header"><h4 style="margin:auto;">Battery</h4></div>

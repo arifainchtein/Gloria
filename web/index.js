@@ -12,7 +12,7 @@ $(document).ready(function() {
     loadSensors(showSensorsIcon);
     setInterval(function() {
         showKeptCode();  // the minutes left on a kept authenticator code
-        if ($('#wifi-configure').hasClass('d-none') && $('#system-info').hasClass('d-none') && $('#power-info').hasClass('d-none') && $('#relay-info').hasClass('d-none') && $('#pump-info').hasClass('d-none') && $('#sensors-info').hasClass('d-none')) {
+        if ($('#wifi-configure').hasClass('d-none') && $('#system-info').hasClass('d-none') && $('#power-info').hasClass('d-none') && $('#relay-info').hasClass('d-none') && $('#pump-info').hasClass('d-none') && $('#sensors-info').hasClass('d-none') && $('#flow-info').hasClass('d-none')) {
             refreshData(true);
             loadPumpData(showPumpCard);
             loadSensors(showSensorsIcon);
@@ -22,6 +22,8 @@ $(document).ready(function() {
             refreshData(false, true);  // the relay panel's counters keep moving
         } else if (!$('#pump-info').hasClass('d-none')) {
             loadPumpData(pumpEditorRefresh);  // status and values move; the rule being edited is kept
+        } else if (!$('#flow-info').hasClass('d-none')) {
+            loadPumpData(function() { showFlowInfo(false); });  // live flow and the calibration count; inputs kept
         }
     }, REFRESH_SECONDS * 1000);
 });
@@ -683,8 +685,13 @@ function showPumpCard() {
     show('gloria-pump');
     showLeds(st);
     $('#gloria-flow-value').text(fixed(st.flow, 1));
-    $('#gloria-flow-detail').text(fixed(st.total, 0) + ' L since start-up');
-    show('gloria-flow');
+    $('#gloria-flow-detail').html('&nbsp;');
+    var fc = mainCfg('flow', true);
+    $('#gloria-flow-title').text(fc.name || 'Flow');
+    $('#gloria-volume-title').text((fc.name || 'Flow') + ' Volume');
+    $('#gloria-volume-value').text(flowTotalText(st.total));
+    $('#gloria-volume-detail').text(flowSinceText(st.totalSince));
+    if (fc.show) { show('gloria-flow'); show('gloria-volume'); }
 }
 
 // ---- the nine status LEDs, as the board shows them (updateStatusLed() in Gloria.ino), grouped 4 | 4 | 1
@@ -701,7 +708,7 @@ var LED_INFO = [
     ['RS485', {green: 'all ok', red: 'one missing', off: 'none'}],
     ['Switch', {green: 'on', yellow: 'OFF', off: 'not read'}],
     ['Mode', {green: 'AUTO', blue: 'MANUAL'}],
-    ['Pump', {green: 'running', off: 'off'}]
+    ['Pump', {green: 'running', yellow: 'data stale', off: 'off'}]
 ];
 
 function showLeds(st) {
@@ -710,8 +717,8 @@ function showLeds(st) {
     function cell(i) {
         var name = LED_COLOURS[String(st.leds[i]).toLowerCase()] || 'off';
         var shown = LED_SHOWN[name];
-        var text = stale ? 'data stale' : (i === 8 && st.fault) ? 'no flow' : (LED_INFO[i][1][name] || name);
-        var blink = i === 8 && st.fault && !stale;
+        var text = (i === 8 && st.fault) ? 'no flow' : (LED_INFO[i][1][name] || name);
+        var blink = i === 8 && st.fault;
         var dot = shown ? 'background:' + shown + ';box-shadow:0 0 6px ' + shown + ';' : 'background:#e3e6ea;border:1px solid #c8ccd2;';
         if (name === 'white') dot += 'border:1px solid #c8ccd2;';
         return '<div style="width:50px;text-align:center;flex:0 0 auto;">' +
@@ -722,7 +729,7 @@ function showLeds(st) {
     function group(from, to) { var h = ''; for (var i = from; i < to; i++) h += cell(i); return '<div style="display:flex;">' + h + '</div>'; }
     var note = st.ledsDark === 'low battery' ? 'LEDs are off on the board (low battery)'
         : st.ledsDark === 'night' ? 'LEDs are dark on the board at night; this is what they stand for'
-        : stale ? 'All yellow: a device the pump rule uses is not heard, pump off' : '';
+        : stale ? 'Pump LED yellow: a device the pump rule uses is not heard, pump off' : '';
     $('#gloria-leds').html('<div style="display:flex;flex-wrap:wrap;justify-content:center;column-gap:14px;row-gap:8px;">' +
         group(0, 4) + group(4, 8) + group(8, 9) + '</div>' +
         (note ? '<div style="text-align:center;font-size:11px;color:#9a7400;margin-top:4px;">' + note + '</div>' : ''));
@@ -740,7 +747,6 @@ function pumpOpenEditor() {
         $('#pump-dryrun').val(pumpEdit.dryRunSec);
         $('#pump-manualmin').val(pumpEdit.manualMin);
         $('#pump-manualminv').val(Number(pumpEdit.manualMinV).toFixed(1));
-        $('#pump-qfactor').val(pumpEdit.qfactor);
         $('#pump-autowhenlow').val(pumpEdit.autoWhenLow ? '1' : '0');
         pumpDrawRows('start');
         pumpDrawRows('stop');
@@ -905,7 +911,7 @@ function pumpSave() {
         dryRunSec: parseInt($('#pump-dryrun').val(), 10),
         manualMin: parseInt($('#pump-manualmin').val(), 10),
         manualMinV: parseFloat($('#pump-manualminv').val()),
-        qfactor: parseFloat($('#pump-qfactor').val()),
+        qfactor: (pumpData && pumpData.status && pumpData.status.q) || pumpEdit.qfactor,  // set with the Flow card's cog
         autoWhenLow: $('#pump-autowhenlow').val() === '1',
         start: pumpEdit.start, stop: pumpEdit.stop
     };
@@ -1317,4 +1323,104 @@ $(document).on('click', '.sensors-addr-go', function() {
 });
 $(document).on('click', '.sensors-forget', function() {
     sensorsPost({formName: 'ForgetSensor', i: $(this).data('i')}, 'Forgotten (it comes back at the next scan if it is still plugged in)');
+});
+
+// ---- Gloria's own flow meter on J6 pin 1 / GPIO23 (2026-12-09): the cog on the Flow card. q factor (a meter size
+// or typed in), bucket calibration (Gloria counts the pulses between Start and Finish: q = pulses / (60 x litres)),
+// and Show on main screen + name (SetMainCard key "flow"). Data: GetPumpData status flow, total, pulses, q, cal
+// {pulses, sec} while calibrating, calMsg = the last calibration's outcome.
+function showFlowInfo(fillInputs) {
+    if (!pumpData) return;
+    var st = pumpData.status, q = st.q;
+    $('#flow-now').text(fixed(st.flow, 2));
+    $('#flow-detail').text(flowTotalText(st.total) + ' L ' + flowSinceText(st.totalSince) + ' \u00b7 ' + st.pulses + ' pulses \u00b7 q ' + Number(q).toFixed(3)
+        + ' (' + fixed(q * 60, 1) + ' pulses per litre)');
+    if (fillInputs || !$('#flow-q').hasClass('conv-dirty')) {
+        var preset = FLOW_METERS.find(function(x) { return Math.abs(x.q - q) < 0.0005; });
+        var h = '';
+        FLOW_METERS.forEach(function(x) { h += '<option value="' + x.q + '"' + (preset === x ? ' selected' : '') + '>' + x.name + '</option>'; });
+        $('#flow-meter').html(h + '<option value=""' + (preset ? '' : ' selected') + '>Calibrated / other</option>');
+        $('#flow-q').val(Number(q).toFixed(3)).removeClass('conv-dirty');
+    }
+    if (st.cal) {
+        $('#flow-cal-count').text(st.cal.pulses + ' pulses counted in ' + pumpAge(st.cal.sec) + (st.cal.pulses ? '' : ' - is the water running?'));
+        $('#flow-cal-idle').hide(); $('#flow-cal-running').show();
+    } else {
+        $('#flow-cal-running').hide(); $('#flow-cal-idle').show();
+        $('#flow-cal-litres').val('');
+    }
+    $('#flow-cal-msg').text(st.calMsg ? 'Last calibration: ' + st.calMsg : '');
+    if (fillInputs || !$('#flow-name').hasClass('conv-dirty')) {
+        var fc = mainCfg('flow', true);
+        $('#flow-show').prop('checked', fc.show);
+        $('#flow-name').val(fc.name).removeClass('conv-dirty');
+    }
+}
+
+function flowPost(data, okText) {
+    $.ajax({
+        type: 'POST', url: '/GloriaServlet', data: data,
+        success: function() {
+            $('#flow-message').html(okText);
+            setTimeout(function() { loadSensors(function() { loadPumpData(function() { showFlowInfo(true); }); }); }, 1200);
+        },
+        error: function(x) { $('#flow-message').html('<span style="color:#c62828">' + escapeHtml(x.responseText || 'Failed') + '</span>'); }
+    });
+}
+
+$(document).on('click', '#flow-info-icon, #flow-info-from-sensors', function(e) {
+    e.preventDefault();
+    stopPowerInfo();
+    $('.display-module').removeClass('d-block').addClass('d-none');
+    $('#flow-info').removeClass('d-none').addClass('d-block');
+    $('#flow-message').html('');
+    loadSensors(function() { loadPumpData(function() { showFlowInfo(true); }); });
+});
+$(document).on('click', '#flow-info-close, #flow-info-close-top', function() { refreshScreen(); });
+$(document).on('change input', '#flow-q, #flow-meter', function() { $('#flow-q').addClass('conv-dirty'); });
+$(document).on('change input', '#flow-name', function() { $(this).addClass('conv-dirty'); });
+$(document).on('change', '#flow-meter', function() { if ($(this).val()) $('#flow-q').val(Number($(this).val()).toFixed(3)); });
+$(document).on('click', '#flow-q-save', function() {
+    $('#flow-q').removeClass('conv-dirty');
+    flowPost({formName: 'SetFlowQ', q: $('#flow-q').val()}, 'Flow meter saved');
+});
+$(document).on('click', '#flow-cal-start', function() {
+    flowPost({formName: 'CalibrateGloriaFlow', action: 'start'}, 'Calibration started: let the water run into the bucket');
+});
+$(document).on('click', '#flow-cal-finish', function() {
+    var l = $('#flow-cal-litres').val();
+    if (!(Number(l) > 0)) { $('#flow-message').html('<span style="color:#c62828">Enter how many litres went into the bucket</span>'); return; }
+    flowPost({formName: 'CalibrateGloriaFlow', action: 'stop', litres: l}, 'Calibrated');
+});
+$(document).on('click', '#flow-cal-cancel', function() {
+    flowPost({formName: 'CalibrateGloriaFlow', action: 'cancel'}, 'Calibration cancelled');
+});
+$(document).on('change', '#flow-show', function() {
+    var on = $(this).is(':checked');
+    flowPost({formName: 'SetMainCard', key: 'flow', show: on ? 1 : 0}, on ? 'Shown on the main screen' : 'Taken off the main screen');
+});
+$(document).on('click', '#flow-name-save', function() {
+    $('#flow-name').removeClass('conv-dirty');
+    flowPost({formName: 'SetMainCard', key: 'flow', name: $('#flow-name').val().trim()}, 'Name saved');
+});
+
+// Volume card (2026-12-09, as Daffodil's for Pool / PipeSplit): litres through the flow meter since its Reset, kept
+// on Gloria across restarts. Whole litres from 10 L up, 2 decimals below (Daffodil's flowTotalText).
+function flowTotalText(l) {
+    if (!(l >= 0)) return '-';
+    return l >= 10 ? l.toFixed(0) : l.toFixed(2);
+}
+function flowSinceText(sec) {
+    if (!sec) return 'since the last reset';
+    var d = new Date(sec * 1000);
+    return 'since ' + d.getDate() + '/' + (d.getMonth() + 1) + '/' + d.getFullYear() + ' ' + d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+$(document).on('click', '#gloria-volume-reset', function() {
+    if (!confirm('Reset ' + $('#gloria-volume-title').text() + ' to 0?')) return;
+    var btn = $(this).prop('disabled', true);
+    $.ajax({
+        type: 'POST', url: '/GloriaServlet', data: {formName: 'ResetFlowTotal'},
+        success: function() { setTimeout(function() { loadPumpData(function() { showPumpCard(); btn.prop('disabled', false); }); }, 1500); },
+        error: function(x) { btn.prop('disabled', false); alert('Could not reset: ' + (x.responseText || 'no answer')); }
+    });
 });

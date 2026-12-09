@@ -82,6 +82,10 @@ The Valentino rows come from the `ValentinoTest` / `TestGloria` sketch defines. 
 
 Terminal J7 supplies the sensors: pin 1 is `V50` (always on), pin 2 is GND. J3 and J6 have no power pins. The digital jumper (JP5, JP6, JP1, JP2) connects the terminal to the level shifter, and the analog jumper (JP8, JP7, JP3, JP4) connects it to the ADS1115 input. The pull-up on the terminal side of each shifter is a 10k to `V50` (R4, R10, R7 and R8 for Q6, Q7, Q1 and Q2), and each GPIO side has a 4.7k to V33.
 
+### Flow meter on GPIO23
+
+The pump's flow meter goes on J6 pin 1 with JP2 closed (R8 is its pull-up) and JP4 open; red and black to J7. Without JP2 GPIO23 sees no pulses (DampPump, 2026-12-09). The cog on the web page's Flow card sets the meter: its q factor (pulses per second at 1 L/min; a meter size or typed in), a bucket calibration (Start, fill a bucket, enter the litres, Finish: q = pulses / (60 x litres), so a solar pump's changing flow does not matter), and whether the Flow card shows on the main screen and under which name. q is kept in the pump rule. The Volume card next to it shows the litres since its Reset button was last pressed (as Daffodil's Volume card on Pool and PipeSplit). Gloria keeps that total in Preferences every 10 minutes, at a Reset and before a COMMA sleep, so a restart loses at most 10 minutes of counting; the OLED and the LoRa packet carry the same total. Serial: `SetFlowQ#<q>`, `CalibrateFlowStart`, `CalibrateFlowStop#<litres>`, `CalibrateFlowCancel`, `ResetFlowTotal`.
+
 ### 1-wire probe on GPIO23
 
 A DS18B20 can use J6 pin 1: close JP2, leave JP4 open, take the probe's VCC and GND from J7. R8 (10k to `V50`) is the pull-up. `TestGloria` has a `OneWire` command that scans and reads it. Not tested on hardware yet.
@@ -100,13 +104,13 @@ The nine LEDs sit in groups of 4, 4 and 1. In the firmware (`updateStatusLed()`)
 | 6 | RS485 sensors | off = none, green = all answering, red = one missing |
 | 7 | Main switch SW1 | yellow = OFF (pump will not run), green = on, off = cannot be read |
 | 8 | Pump mode | green = AUTO, blue = MANUAL |
-| 9 | Pump | off = not running, green = running, flashing red = stopped for no flow |
+| 9 | Pump | off = not running, green = running, yellow = data stale, flashing red = stopped for no flow |
 
-All nine yellow: AUTO could run, but a device the pump rule uses is not heard, so the pump is off. LED 9 flashing red: the pump ran with no flow and was stopped; the other LEDs keep showing their own status. Press START or clear the fault on the web page. The LEDs are off at night and on a low battery, and they flash on and off while CLOUDY.
+LED 9 yellow: AUTO could run, but a device the pump rule uses is not heard, so the pump is off; the other LEDs keep showing their own status (until 2026-12-07 all nine turned yellow). LED 9 flashing red: the pump ran with no flow and was stopped; the other LEDs keep showing their own status. Press START or clear the fault on the web page. The LEDs are off at night and on a low battery, and they flash on and off while CLOUDY.
 
 ## RS485 sensors (plug and play)
 
-Wiring: J3 pin 2 / GPIO33 (JP5) <- Clipsall RX, J6 pin 2 / GPIO32 (JP1) -> Clipsall TX, J3 pin 1 / GPIO18 (JP6) -> Clipsall DE. Leave JP2 open: J6 pin 1 / GPIO23 is the flow meter. Sensor A/B go to the Clipsall's J4. Power the sensors as their label says (the soil probe runs on 3.3-24 V).
+Wiring: J3 pin 2 / GPIO33 (JP5) <- Clipsall RX, J6 pin 2 / GPIO32 (JP1) -> Clipsall TX, J3 pin 1 / GPIO18 (JP6) -> Clipsall DE. J6 pin 1 / GPIO23 is the flow meter: close JP2 (digital path through Q2, R8 10k to `V50` is the pull-up an open-collector Hall meter needs) and leave JP4 open; the meter's power comes from J7. Do not wire anything RS485 to J6 pin 1. Sensor A/B go to the Clipsall's J4. Power the sensors as their label says (the soil probe runs on 3.3-24 V).
 
 **Clipsall RS485 board: bridge R2.** Its RX output goes through a divider (R2 10k RO to RX, R3 20k RX to GND) meant for a 3.3 V pin wired straight to it. On Gloria that line meets the level shifter's 10k pull-up to `V50` (R4 on Q6), so RX only falls to about 2.4 V and GPIO33 never sees a low. Measured 2026-11-26 with A at GND and B at V50: RO 7 mV, RX 2.4 V. The symptom is `own echo on 0 of N requests` with 0 garbled replies. Short R2 so RX follows RO (0-5 V is fine on the shifter's terminal side). DE has a milder version of the same conflict: the Clipsall's R1 10k pull-down against the shield's 10k pull-up gives about 2.5 V high, above the MAX485's 2.0 V minimum. Remove R1 if DE proves marginal.
 
