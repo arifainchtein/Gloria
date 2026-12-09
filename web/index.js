@@ -383,7 +383,9 @@ function showBattery() {
     var mA = Number(currentData.batteryCurrentMa);
     var flow = mA >= 0 ? 'charging ' + mA.toFixed(0) + ' mA' : 'discharging ' + (-mA).toFixed(0) + ' mA';
     var chemistry = BATTERY_CHEMISTRIES[currentData.batteryChemistry] || '';
-    $('#langley-battery-detail').html(flow + '<br>' + chemistry + ', ' + showRuntime(currentData.estimatedRuntime));
+    var tc = pumpData && pumpData.status && pumpData.status.batteryTempC;  // the thermistor, from GetPumpData
+    var temp = typeof tc === 'number' ? ' &middot; ' + tc.toFixed(1) + ' &deg;C' : '';
+    $('#langley-battery-detail').html(flow + temp + '<br>' + chemistry + ', ' + showRuntime(currentData.estimatedRuntime));
     show('langley-battery');
 }
 
@@ -692,6 +694,7 @@ function showPumpCard() {
     $('#gloria-volume-value').text(flowTotalText(st.total));
     $('#gloria-volume-detail').text(flowSinceText(st.totalSince));
     if (fc.show) { show('gloria-flow'); show('gloria-volume'); }
+    if (currentData) showBattery();  // the battery temperature arrives with the pump data
 }
 
 // ---- the nine status LEDs, as the board shows them (updateStatusLed() in Gloria.ino), grouped 4 | 4 | 1
@@ -1125,11 +1128,31 @@ function showSensorsCard() {
     $('#sensors-list').html(h);
 }
 
+// A short popup at the top of the screen (2026-12-10: Forget gave no feedback you could see - the S card's message
+// line is easy to miss). Gone after 3 s or on a tap. Text only, never HTML.
+var toastTimer = null;
+function toast(text, error) {
+    var t = $('#gloria-toast');
+    if (!t.length) {
+        t = $('<div id="gloria-toast" role="status"></div>').css({position: 'fixed', top: '16px', left: '50%', transform: 'translateX(-50%)',
+            zIndex: 2000, maxWidth: '90%', padding: '10px 18px', borderRadius: '6px', color: '#fff', fontSize: '15px',
+            boxShadow: '0 2px 10px rgba(0,0,0,0.3)', textAlign: 'center', cursor: 'pointer', display: 'none'})
+            .on('click', function() { $(this).fadeOut(150); });
+        $('body').append(t);
+    }
+    t.text(text).css('background', error ? '#c62828' : '#2e7d32').stop(true, true).fadeIn(150);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function() { t.fadeOut(300); }, 3000);
+}
+
 function sensorsPost(data, okText) {
     $.ajax({
         type: 'POST', url: '/GloriaServlet', data: data,
-        success: function() { $('#sensors-message').html(okText); setTimeout(function() { loadSensors(showSensorsCard); }, 1000); },
-        error: function(x) { $('#sensors-message').html('<span style="color:#c62828">' + escapeHtml(x.responseText || 'Failed') + '</span>'); }
+        success: function() { $('#sensors-message').html(okText); toast(okText); setTimeout(function() { loadSensors(showSensorsCard); }, 1000); },
+        error: function(x) {
+            $('#sensors-message').html('<span style="color:#c62828">' + escapeHtml(x.responseText || 'Failed') + '</span>');
+            toast(x.responseText || 'Failed', true);
+        }
     });
 }
 

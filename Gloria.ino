@@ -1727,6 +1727,9 @@ void fillPumpData(JsonDocument &json) {
   }
   uint8_t op = langleyData.operatingStatus;
   st["ledsDark"] = awakeDark ? "night" : (op == OPERATING_STATUS_COMMA || op == OPERATING_STATUS_NO_LED) ? "low battery" : "";
+  // 2026-12-10: the battery thermistor for the main screen's Battery card (GetWebData comes from the shared
+  // LangleyWifiManager and has no battery temperature). Left out when there is no thermistor.
+  if (batteryThermistorPresent && !isnan(batteryThermistorC)) st["batteryTempC"] = batteryThermistorC;
 
   portENTER_CRITICAL(&pumpRuleMux);
   PumpRule r = pumpRulePendingSet ? pumpRulePending : pumpRule;
