@@ -31,6 +31,8 @@
             <a id="sensors-info-icon" href="#" title="RS485 sensors" style="text-decoration:none;"><span id="sensors-icon-letter" style="font-size:24px;font-weight:bold;color:#6c757d;">S</span></a>
         </div>
         <hr>
+        <!-- Battery over-temperature (2026-12-10): on every screen while GetPumpData's status.batteryHot is set -->
+        <div id="battery-hot-banner" role="alert" style="display:none;margin:0 5px 15px 5px;padding:12px;border-radius:6px;background:#c62828;color:#fff;font-size:18px;font-weight:bold;"></div>
         <div class="row" style="margin-left:5px;margin-right:5px">
             <div id="system-info" class="col-sm-12 col-md-3 col-lg-3 card display-module d-none" style="margin-bottom:10px;">
                 <div class="row card-body" style="padding:10px;">
@@ -76,6 +78,10 @@
                     <div id="pw-soc-note" style="font-size:12px;color:#6c757d;text-align:center;margin-bottom:10px;"></div>
                     <h6 class="pw-section">Now</h6>
                     <div id="pw-sensors"></div>
+                    <h6 class="pw-section">Battery temperature alarm</h6>
+                    <div style="font-size:14px;">Alarm at <input id="bat-alarm-c" type="number" min="0" max="80" step="0.5" style="width:70px;"> &deg;C
+                        <button class="btn btn-outline-primary btn-sm" id="bat-alarm-save" type="button">Save</button></div>
+                    <div style="font-size:12px;color:#6c757d;margin-bottom:6px;">At or above it: a red banner here and an emergency LoRa message to Annabelle at once, repeated every 5 min until it is 2 &deg;C cooler. 20 to 80 &deg;C, 0 = off.</div>
                     <h6 class="pw-section">Valentino board</h6>
                     <div id="pw-board"></div>
                     <h6 class="pw-section">Vital signs</h6>

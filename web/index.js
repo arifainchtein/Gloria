@@ -383,8 +383,9 @@ function showBattery() {
     var mA = Number(currentData.batteryCurrentMa);
     var flow = mA >= 0 ? 'charging ' + mA.toFixed(0) + ' mA' : 'discharging ' + (-mA).toFixed(0) + ' mA';
     var chemistry = BATTERY_CHEMISTRIES[currentData.batteryChemistry] || '';
-    var tc = pumpData && pumpData.status && pumpData.status.batteryTempC;  // the thermistor, from GetPumpData
-    var temp = typeof tc === 'number' ? ' &middot; ' + tc.toFixed(1) + ' &deg;C' : '';
+    var st = pumpData && pumpData.status;
+    var tc = st && st.batteryTempC;  // the thermistor, from GetPumpData
+    var temp = typeof tc === 'number' ? ' &middot; ' + (st.batteryHot ? '<b style="color:#c62828">' + tc.toFixed(1) + ' &deg;C TOO HOT</b>' : tc.toFixed(1) + ' &deg;C') : '';
     $('#langley-battery-detail').html(flow + temp + '<br>' + chemistry + ', ' + showRuntime(currentData.estimatedRuntime));
     show('langley-battery');
 }
@@ -532,6 +533,34 @@ function showPowerInfo(d){
     $('#pw-vital').html(html);
 }
 
+// ---- Battery over-temperature alarm (2026-12-10): GetPumpData status batteryTempC, batteryAlarmC (0 = off), batteryHot.
+// The banner shows on every screen; the threshold is set in the power panel (POST SetBatteryAlarm temp).
+function showBatteryHotBanner() {
+    var st = pumpData && pumpData.status;
+    var b = $('#battery-hot-banner');
+    if (!st || !st.batteryHot) { b.hide(); return; }
+    b.text('BATTERY TOO HOT: ' + fixed(st.batteryTempC, 1) + ' \u00B0C, at or above its alarm of ' + fixed(st.batteryAlarmC, 1)
+        + ' \u00B0C. Check the battery, the charger and the shed ventilation.').show();
+}
+
+function fillBatteryAlarm() {
+    var st = pumpData && pumpData.status;
+    if (st && st.batteryAlarmC !== undefined) $('#bat-alarm-c').val(st.batteryAlarmC);
+}
+
+$(document).on('click', '#bat-alarm-save', function() {
+    var btn = $(this).prop('disabled', true);
+    $.ajax({
+        type: 'POST', url: '/GloriaServlet', data: {formName: 'SetBatteryAlarm', temp: $('#bat-alarm-c').val()},
+        success: function() {
+            var v = Number($('#bat-alarm-c').val());
+            toast(v === 0 ? 'Battery temperature alarm off' : 'Battery alarm set to ' + v + ' \u00B0C');
+            setTimeout(function() { loadPumpData(function() { fillBatteryAlarm(); btn.prop('disabled', false); }); }, 1500);
+        },
+        error: function(x) { toast(x.responseText || 'Failed', true); btn.prop('disabled', false); }
+    });
+});
+
 function loadPowerInfo(){
     $.ajax({
         type: "GET",
@@ -549,6 +578,7 @@ function stopPowerInfo(){
 $(document).on('click', '#power-info-icon', function(){
     $('.display-module').removeClass('d-block').addClass('d-none');
     $('#power-info').removeClass('d-none').addClass('d-block');
+    loadPumpData(fillBatteryAlarm);
     loadPowerInfo();
     stopPowerInfo();
     powerTimer = setInterval(loadPowerInfo, 5000);
@@ -640,7 +670,7 @@ var PUMP_OP_SYMBOL = {'<': '<', '<=': '≤', '>': '>', '>=': '≥'};
 function loadPumpData(then) {
     $.ajax({
         type: 'GET', url: '/GloriaServlet', data: {formName: 'GetPumpData'}, dataType: 'json',
-        success: function(d) { pumpData = d; showPumpIcon(); if (then) then(); },
+        success: function(d) { pumpData = d; showPumpIcon(); showBatteryHotBanner(); if (then) then(); },
         error: function(e) { console.log('pump: ' + JSON.stringify(e)); }
     });
 }

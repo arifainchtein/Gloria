@@ -280,6 +280,7 @@ String mainCardSet(const String &key, const String *show, const String *name, co
 String flowWebSetQ(const String &q);
 String flowWebCalibrate(const String &action, const String &litres);
 extern volatile bool flowTotalResetPending;  // the Volume card's Reset, applied by loop()
+String batteryAlarmWebSet(const String &c);    // the power panel's battery alarm temperature (2026-12-10)
 
 // RS485 sensors - see "RS485 sensors (Modbus RTU), plug and play" further down
 HardwareSerial rs485(2);
@@ -362,6 +363,8 @@ public:
         // Gloria's own flow meter: q (pulses/s per L/min). Only the reading changes (the no-flow protection looks
         // for any pulse), so no authenticator code - the same as the converter's flow meters.
         err = flowWebSetQ(param(request, "q"));
+      } else if (formName == "SetBatteryAlarm") {  // the power panel: temp (C, 0 = off); loop() applies it
+        err = batteryAlarmWebSet(param(request, "temp"));
       } else if (formName == "ResetFlowTotal") {  // the Volume card's Reset; loop() applies it
         flowTotalResetPending = true;
         err = "";
@@ -1106,6 +1109,23 @@ float flowTotalLitres = 0;
 uint32_t flowTotalSince = 0;
 volatile bool flowTotalResetPending = false;
 #define FLOW_TOTAL_SAVE_MS 600000UL
+
+// ---- Battery over-temperature alarm (2026-12-10) ----
+// The battery thermistor at or above batteryAlarmC (set on the power panel, Preferences "gloria"/"batAlarmC", default
+// 45 C: the charging limit of both LiFePO4 and lead-acid) is an emergency: a red banner on the web page, batteryHot in
+// GloriaData, and a LoRa send straight away (not at the next scheduled one), repeated at least every 5 min while hot.
+// Clears 2 C below the threshold, so it does not flap. 0 = off. Nothing to do with the pump, so no authenticator code.
+#define BATTERY_ALARM_DEFAULT_C 45.0f
+#define BATTERY_ALARM_MIN_C 20.0f
+#define BATTERY_ALARM_MAX_C 80.0f
+#define BATTERY_ALARM_HYSTERESIS_C 2.0f
+#define BATTERY_HOT_RESEND_MS 300000UL
+float batteryAlarmC = BATTERY_ALARM_DEFAULT_C;
+volatile bool batteryAlarmPendingSet = false;  // from the web page, applied (and saved) by loop()
+volatile float batteryAlarmPending = 0;
+bool batteryHot = false;
+bool batteryHotSendDue = false;  // changed since the last send: send now
+uint32_t batteryHotSentMs = 0;
 void flowTotalSave();
 bool rtcLostPower();
 
@@ -1465,6 +1485,56 @@ void flowTotalSave() {
   gloriaPrefs.end();
 }
 
+void batteryAlarmLoad() {
+  gloriaPrefs.begin("gloria", true);
+  batteryAlarmC = gloriaPrefs.getFloat("batAlarmC", BATTERY_ALARM_DEFAULT_C);
+  gloriaPrefs.end();
+  if (!(batteryAlarmC == 0 || (batteryAlarmC >= BATTERY_ALARM_MIN_C && batteryAlarmC <= BATTERY_ALARM_MAX_C)))
+    batteryAlarmC = BATTERY_ALARM_DEFAULT_C;
+}
+
+void batteryAlarmSet(float c) {  // loop() only: Preferences
+  batteryAlarmC = c;
+  gloriaPrefs.begin("gloria", false);
+  gloriaPrefs.putFloat("batAlarmC", c);
+  gloriaPrefs.end();
+  if (debug) Serial.printf("Battery alarm temperature set to %.1f C (0 = off)\n", c);
+}
+
+// "" if c is a temperature the alarm can use (20 to 80 C, or 0 for off); it is applied by loop()
+String batteryAlarmCheck(const String &c, float &v) {
+  String t = c;
+  t.trim();
+  if (!t.length()) return "Enter a temperature";
+  v = t.toFloat();
+  if (v == 0 && t != "0") return "Enter a temperature";
+  if (v != 0 && !(v >= BATTERY_ALARM_MIN_C && v <= BATTERY_ALARM_MAX_C)) return "The alarm temperature must be 20 to 80 C (0 = off)";
+  return "";
+}
+
+String batteryAlarmWebSet(const String &c) {
+  float v;
+  String e = batteryAlarmCheck(c, v);
+  if (e.length()) return e;
+  batteryAlarmPending = v;
+  batteryAlarmPendingSet = true;
+  return "";
+}
+
+// After every readSensorData() in loop(): on at the threshold, off 2 C below. No thermistor = not hot.
+void batteryAlarmUpdate() {
+  bool hot = batteryHot;
+  if (batteryAlarmC <= 0 || !batteryThermistorPresent || isnan(batteryThermistorC)) hot = false;
+  else if (batteryThermistorC >= batteryAlarmC) hot = true;
+  else if (batteryThermistorC < batteryAlarmC - BATTERY_ALARM_HYSTERESIS_C) hot = false;
+  if (hot != batteryHot) {
+    batteryHot = hot;
+    batteryHotSendDue = true;
+    if (debug) Serial.printf("BATTERY %s: %.1f C, alarm at %.1f C\n", hot ? "TOO HOT" : "temperature back to normal",
+                             batteryThermistorC, batteryAlarmC);
+  }
+}
+
 // loop(): the Volume card's Reset (ResetFlowTotal) or the serial command
 void flowTotalReset() {
   flowTotalLitres = 0;
@@ -1730,6 +1800,8 @@ void fillPumpData(JsonDocument &json) {
   // 2026-12-10: the battery thermistor for the main screen's Battery card (GetWebData comes from the shared
   // LangleyWifiManager and has no battery temperature). Left out when there is no thermistor.
   if (batteryThermistorPresent && !isnan(batteryThermistorC)) st["batteryTempC"] = batteryThermistorC;
+  st["batteryAlarmC"] = batteryAlarmC;  // 0 = off
+  st["batteryHot"] = batteryHot;
 
   portENTER_CRITICAL(&pumpRuleMux);
   PumpRule r = pumpRulePendingSet ? pumpRulePending : pumpRule;
@@ -1805,6 +1877,11 @@ void pumpApplyWebChanges() {
   if (flowTotalResetPending) {
     flowTotalResetPending = false;
     flowTotalReset();
+  }
+  if (batteryAlarmPendingSet) {
+    batteryAlarmPendingSet = false;
+    batteryAlarmSet(batteryAlarmPending);
+    batteryAlarmUpdate();
   }
   if (pumpFaultClearPending) {
     pumpFaultClearPending = false;
@@ -3021,6 +3098,8 @@ GloriaData buildGloriaData() {
   g.latitude = langleyData.latitude;
   g.longitude = langleyData.longitude;
   g.altitude = langleyData.altitude;
+  g.batteryHot = batteryHot ? 1 : 0;
+  g.batteryAlarmC = batteryAlarmC;
   return g;
 }
 
@@ -3529,6 +3608,7 @@ void setup() {
   // ---- Pump rule and flow meter ----
   pumpRuleLoad();
   flowTotalLoad();
+  batteryAlarmLoad();
   oledScreenSecondsLoad();
   if (debug) Serial.println("Pump rule: " + pumpRuleToJson(pumpRule));
   // Only one function so far (0000x); an unassigned position still runs it, so the no-flow protection keeps its meter
@@ -3779,6 +3859,7 @@ void loop() {
     if (displayTimer.status()) {
       displayTimer.reset();
       readSensorData();
+      batteryAlarmUpdate();
       updateOperatingMode();
       manageWifi();
       updateDisplays();
@@ -3845,7 +3926,12 @@ void loop() {
         sendTimer.reset();
         sendNow = !isDutyCycleStatus;  // a duty-cycling wake sends from goToSleep()
       }
+      // Battery over-temperature: send at once when it starts or ends, and at least every 5 min while hot, whatever
+      // the operating mode (COMMA has gone to sleep above and never gets here).
+      if (batteryHotSendDue || (batteryHot && millis() - batteryHotSentMs >= BATTERY_HOT_RESEND_MS)) sendNow = true;
       if (sendNow) {
+        batteryHotSendDue = false;
+        batteryHotSentMs = millis();
         sendLangleyData();
         // FULL_MODE never reaches goToSleep(), where vital signs are normally sent. millis()
         // restarts on every wake, so a duty-cycling unit never gets past the first check.
@@ -3949,6 +4035,16 @@ void loop() {
                                                        flowQ ? x : NAN, flowQ ? NAN : x);
       if (e) Serial.printf("Failure-%s %s\n", flowQ ? "SetRemoteFlowQ" : "SetRemotePressureRange", e);
       else Serial.printf("Ok-%s %.3f\n", flowQ ? "SetRemoteFlowQ" : "SetRemotePressureRange", x);
+    } else if (command.startsWith("SetBatteryAlarm")) {
+      // SetBatteryAlarm#<C>: the battery over-temperature alarm, 20 to 80 C, 0 = off
+      float v;
+      String e = batteryAlarmCheck(generalFunctions.getValue(command, '#', 1), v);
+      if (e.length()) Serial.printf("Failure-SetBatteryAlarm %s\n", e.c_str());
+      else {
+        batteryAlarmSet(v);
+        batteryAlarmUpdate();
+        Serial.printf("Ok-SetBatteryAlarm %.1f\n", v);
+      }
     } else if (command.startsWith("ResetFlowTotal")) {
       flowTotalReset();
       Serial.println(F("Ok-ResetFlowTotal"));
