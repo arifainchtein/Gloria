@@ -182,9 +182,16 @@
 // NOTE: BATTERY_CAPACITY_MAH only controls firmware's LOW-battery behavior (when to sleep/COMMA).
 // The Valentino Build 3 charger (BQ24650) sets the CHARGE voltage in hardware with JP7/JP8
 // (configuration guide section 4): both open 13.6 V, either one closed 14.2 V, both closed 14.9 V.
-// Firmware cannot read JP7/JP8, so CHARGE_REGULATION_VOLTS must be set to match them by hand.
-// It is only used to name the charge stage on the web Power panel (bulk / absorption / float).
-#define CHARGE_REGULATION_VOLTS 13.6f   // <-- set to match JP7/JP8
+// Firmware cannot read JP7/JP8, so the voltage they set is chosen on the web Power panel to match (2026-12-10, until
+// then a #define of 13.6 here: wrong on DamPump, JP7 closed = 14.2 V, so 13.9 V in bulk showed as absorption).
+// Preferences "gloria"/"chargeV": 13.6, 14.2 or 14.9; 0 (not set) = by the chemistry jumper JP3: lead-acid 14.2 V,
+// LiFePO4 13.6 V. It is only used to name the charge stage (bulk / absorption / float) - the charger does not see it.
+#define CHARGE_VOLTS_LEAD_ACID_DEFAULT 14.2f
+#define CHARGE_VOLTS_LIFEPO4_DEFAULT 13.6f
+float chargeVoltsSet = 0;            // 0 = by chemistry
+volatile float chargeVoltsPending = -1;  // from the web page (-1 = none), saved by loop()
+float chargeRegulationVolts();
+String chargeVoltsWebSet(const String &v);
 #define CHARGE_CV_MARGIN_VOLTS 0.25f    // within this of the set voltage = constant-voltage stage
                                         // (allows for the INA219 offset and wiring drop)
 #define FLOAT_CURRENT_FRACTION 0.02f    // below 2% of capacity (140 mA for 7 Ah) = battery full
@@ -363,6 +370,8 @@ public:
         // Gloria's own flow meter: q (pulses/s per L/min). Only the reading changes (the no-flow protection looks
         // for any pulse), so no authenticator code - the same as the converter's flow meters.
         err = flowWebSetQ(param(request, "q"));
+      } else if (formName == "SetChargeVolts") {  // the power panel: v = 13.6 / 14.2 / 14.9, 0 = by chemistry
+        err = chargeVoltsWebSet(param(request, "v"));
       } else if (formName == "SetBatteryAlarm") {  // the power panel: temp (C, 0 = off); loop() applies it
         err = batteryAlarmWebSet(param(request, "temp"));
       } else if (formName == "ResetFlowTotal") {  // the Volume card's Reset; loop() applies it
@@ -1535,6 +1544,46 @@ void batteryAlarmUpdate() {
   }
 }
 
+// ---- The charger's set voltage (JP7/JP8), chosen on the Power panel - see CHARGE_VOLTS_LEAD_ACID_DEFAULT ----
+float chargeRegulationVolts() {
+  if (chargeVoltsSet > 0) return chargeVoltsSet;
+  return langleyData.batteryChemistry == (uint8_t)CHEM_LIFEPO4 ? CHARGE_VOLTS_LIFEPO4_DEFAULT : CHARGE_VOLTS_LEAD_ACID_DEFAULT;
+}
+
+void chargeVoltsLoad() {
+  gloriaPrefs.begin("gloria", true);
+  chargeVoltsSet = gloriaPrefs.getFloat("chargeV", 0);
+  gloriaPrefs.end();
+  if (chargeVoltsSet != 13.6f && chargeVoltsSet != 14.2f && chargeVoltsSet != 14.9f) chargeVoltsSet = 0;
+}
+
+void chargeVoltsSave(float v) {  // loop() only: Preferences
+  chargeVoltsSet = v;
+  gloriaPrefs.begin("gloria", false);
+  gloriaPrefs.putFloat("chargeV", v);
+  gloriaPrefs.end();
+  if (debug) Serial.printf("Charge voltage (JP7/JP8) set to %.1f V (0 = by chemistry: %.1f V)\n", v, chargeRegulationVolts());
+}
+
+// "" and v if the text is one of the jumper voltages, or 0 for "by chemistry"
+String chargeVoltsCheck(const String &t, float &v) {
+  String x = t;
+  x.trim();
+  if (x == "0" || x == "13.6" || x == "14.2" || x == "14.9") {
+    v = x == "0" ? 0 : x == "13.6" ? 13.6f : x == "14.2" ? 14.2f : 14.9f;
+    return "";
+  }
+  return "The charge voltage must be 13.6, 14.2 or 14.9 V (0 = by chemistry)";
+}
+
+String chargeVoltsWebSet(const String &t) {
+  float v;
+  String e = chargeVoltsCheck(t, v);
+  if (e.length()) return e;
+  chargeVoltsPending = v;
+  return "";
+}
+
 // loop(): the Volume card's Reset (ResetFlowTotal) or the serial command
 void flowTotalReset() {
   flowTotalLitres = 0;
@@ -1877,6 +1926,11 @@ void pumpApplyWebChanges() {
   if (flowTotalResetPending) {
     flowTotalResetPending = false;
     flowTotalReset();
+  }
+  if (chargeVoltsPending >= 0) {
+    float v = chargeVoltsPending;
+    chargeVoltsPending = -1;
+    chargeVoltsSave(v);
   }
   if (batteryAlarmPendingSet) {
     batteryAlarmPendingSet = false;
@@ -3190,7 +3244,7 @@ void updateChargeStage() {
     lowCurrentSinceMs = 0;
     return;
   }
-  if (langleyData.batteryVoltage < CHARGE_REGULATION_VOLTS - CHARGE_CV_MARGIN_VOLTS) {
+  if (langleyData.batteryVoltage < chargeRegulationVolts() - CHARGE_CV_MARGIN_VOLTS) {
     chargeStage = STAGE_BULK;  // constant current: as much as J7 (or the panel) allows
     lowCurrentSinceMs = 0;
     return;
@@ -3227,7 +3281,8 @@ void fillPowerData(JsonDocument &json) {
   live["wifiOnDemandSec"] = (wifiOnDemandUntil != 0 && now < (long)wifiOnDemandUntil) ? (long)wifiOnDemandUntil - now : 0;
   live["chargerState"] = (int)chargerState;
   live["chargeStage"] = (int)chargeStage;
-  live["chargeVolts"] = CHARGE_REGULATION_VOLTS;
+  live["chargeVolts"] = chargeRegulationVolts();
+  live["chargeVoltsSet"] = chargeVoltsSet;  // 0 = by chemistry
   live["stat1V"] = stat1Volts;
   live["stat2V"] = stat2Volts;
   if (batteryThermistorPresent) live["batteryTempC"] = batteryThermistorC;
@@ -3610,6 +3665,7 @@ void setup() {
   pumpRuleLoad();
   flowTotalLoad();
   batteryAlarmLoad();
+  chargeVoltsLoad();
   oledScreenSecondsLoad();
   if (debug) Serial.println("Pump rule: " + pumpRuleToJson(pumpRule));
   // Only one function so far (0000x); an unassigned position still runs it, so the no-flow protection keeps its meter
@@ -4036,6 +4092,15 @@ void loop() {
                                                        flowQ ? x : NAN, flowQ ? NAN : x);
       if (e) Serial.printf("Failure-%s %s\n", flowQ ? "SetRemoteFlowQ" : "SetRemotePressureRange", e);
       else Serial.printf("Ok-%s %.3f\n", flowQ ? "SetRemoteFlowQ" : "SetRemotePressureRange", x);
+    } else if (command.startsWith("SetChargeVolts")) {
+      // SetChargeVolts#<13.6|14.2|14.9|0>: the voltage JP7/JP8 set, 0 = by chemistry (lead-acid 14.2, LiFePO4 13.6)
+      float v;
+      String e = chargeVoltsCheck(generalFunctions.getValue(command, '#', 1), v);
+      if (e.length()) Serial.printf("Failure-SetChargeVolts %s\n", e.c_str());
+      else {
+        chargeVoltsSave(v);
+        Serial.printf("Ok-SetChargeVolts %.1f\n", chargeRegulationVolts());
+      }
     } else if (command.startsWith("SetBatteryAlarm")) {
       // SetBatteryAlarm#<C>: the battery over-temperature alarm, 20 to 80 C, 0 = off
       float v;

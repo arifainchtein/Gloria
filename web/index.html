@@ -78,6 +78,14 @@
                     <div id="pw-soc-note" style="font-size:12px;color:#6c757d;text-align:center;margin-bottom:10px;"></div>
                     <h6 class="pw-section">Now</h6>
                     <div id="pw-sensors"></div>
+                    <h6 class="pw-section">Charge voltage (JP7/JP8)</h6>
+                    <div style="font-size:14px;"><select id="charge-volts" style="font-size:13px;">
+                        <option value="0">By chemistry (lead-acid 14.2 V, LiFePO4 13.6 V)</option>
+                        <option value="13.6">13.6 V - JP7 and JP8 open</option>
+                        <option value="14.2">14.2 V - JP7 or JP8 closed</option>
+                        <option value="14.9">14.9 V - JP7 and JP8 closed</option></select>
+                        <button class="btn btn-outline-primary btn-sm" id="charge-volts-save" type="button">Save</button></div>
+                    <div style="font-size:12px;color:#6c757d;margin-bottom:6px;">Gloria cannot read the jumpers: choose what they are set to. Only names the charge stage (bulk / absorption / float); the charger itself follows the jumpers.</div>
                     <h6 class="pw-section">Battery temperature alarm</h6>
                     <div style="font-size:14px;">Alarm at <input id="bat-alarm-c" type="number" min="0" max="80" step="0.5" style="width:70px;"> &deg;C
                         <button class="btn btn-outline-primary btn-sm" id="bat-alarm-save" type="button">Save</button></div>

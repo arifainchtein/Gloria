@@ -496,7 +496,11 @@ function showPowerInfo(d){
     html += pwRow('Solar panel', (live.panelV || 0).toFixed(2) + ' V');
     html += pwRow('Solar panel current', Math.max(0, live.panelMa || 0).toFixed(0) + ' mA');
     html += pwRow('Charger', chargerText(d, live));
-    html += pwRow('Charge voltage (JP7/JP8)', (live.chargeVolts || 0).toFixed(1) + ' V (set in firmware)');
+    html += pwRow('Charge voltage (JP7/JP8)', (live.chargeVolts || 0).toFixed(1) + ' V' + (live.chargeVoltsSet ? '' : ' (by chemistry)'));
+    if (!powerChargeFilled && live.chargeVoltsSet !== undefined) {  // once per opening, so a choice being made is not undone
+        $('#charge-volts').val(String(live.chargeVoltsSet ? Number(live.chargeVoltsSet).toFixed(1) : 0));
+        powerChargeFilled = true;
+    }
     html += pwRow('Battery temperature', live.batteryTempC !== undefined ? live.batteryTempC.toFixed(1) + ' &deg;C' : 'no thermistor');
     html += pwRow('Mode', OPERATING_MODES[live.operatingStatus] || ('Mode ' + live.operatingStatus));
     html += pwRow('Pump relay output', live.pumpRelay ? 'on' : 'off');
@@ -561,6 +565,16 @@ $(document).on('click', '#bat-alarm-save', function() {
     });
 });
 
+var powerChargeFilled = false;
+$(document).on('click', '#charge-volts-save', function() {
+    var btn = $(this).prop('disabled', true), v = $('#charge-volts').val();
+    $.ajax({
+        type: 'POST', url: '/GloriaServlet', data: {formName: 'SetChargeVolts', v: v},
+        success: function() { toast(v === '0' ? 'Charge voltage: by chemistry' : 'Charge voltage set to ' + v + ' V'); btn.prop('disabled', false); setTimeout(loadPowerInfo, 1500); },
+        error: function(x) { toast(x.responseText || 'Failed', true); btn.prop('disabled', false); }
+    });
+});
+
 function loadPowerInfo(){
     $.ajax({
         type: "GET",
@@ -579,6 +593,7 @@ $(document).on('click', '#power-info-icon', function(){
     $('.display-module').removeClass('d-block').addClass('d-none');
     $('#power-info').removeClass('d-none').addClass('d-block');
     loadPumpData(fillBatteryAlarm);
+    powerChargeFilled = false;
     loadPowerInfo();
     stopPowerInfo();
     powerTimer = setInterval(loadPowerInfo, 5000);
