@@ -129,6 +129,14 @@ Serial commands: `GetSensors`, `ScanSensors` (or `ScanSensors#full`), `ForgetSen
 
 To add a sensor model, add its value list, decode function and one line to `MODBUS_SENSOR_DRIVERS` in `ModbusSensorDrivers.cpp`. Never rename an existing driver id, because found sensors are remembered by it.
 
+## WiFi at night
+
+By default WiFi only runs in FULL_MODE with enough sun, so it goes off at night (NO_LED) and when CLOUDY. In summer the battery is in float by 10 am, so there's no reason to cut it then. In winter there may be.
+
+**At night** in the web page's WiFi Config panel (Off at night / On at night) changes this. On keeps WiFi up in FULL_MODE, CLOUDY and NO_LED as long as the battery (under load) is above the floor, which is the sleeping voltage + 0.2 V (the same floor as WiFi on demand). SLEEP and COMMA still drop WiFi, and a LoRa WiFi-off still holds it off for an hour. The switch saves as soon as it is flipped. The setting is kept in Preferences `gloria`/`wifiNight` and is off by default.
+
+Serial commands: `GetWifiNight` (prints on/off), `SetWifiNight#1` / `SetWifiNight#0`. Web: `/GloriaServlet` GET `formName=GetWifiNight` returns `{"on":true|false}`, POST `formName=SetWifiNight` with `on=0|1`.
+
 ## Status
 
 Schematic finished (ERC 0 errors). PCB in sync with the schematic and nearly routed (2026-10-26). Nothing has been run on hardware.

@@ -222,6 +222,12 @@
                     <div class="input-group ap-mode d-inline-flex" id="ap-grp"><span class="input-group-text">AP SSID</span><input class="form-control" type="text" id="ap-address"></div>
                     <div class="input-group ap-mode d-inline-flex" id="ap-pass-grp" style="margin-top:20px"><span class="input-group-text">Password</span><input class="form-control" type="password" id="ap-password"></div>
                     <div class="input-group ap-mode d-inline-flex" id="ap-host-grp" style="margin-top:20px;"><span class="input-group-text">Host Name</span><input class="form-control" type="text" id="ap-hostname"></div>
+                    <hr>
+                    <div id="wifi-night-grp">
+                        <h5>At night</h5><p class="form-text">On: WiFi stays up at night and on cloudy days while the battery is healthy (good in summer). Off: WiFi only runs with enough sun (saves the battery in winter). Saved straight away.</p>
+                        <div class="input-group"><label class="form-label" style="margin-top:1px;margin-right:5px;">Off at night</label><label class="form-label switch" style="margin-top:-15px;"><input type="checkbox" id="wifi-night-switch"><span class="slider round">&nbsp;&nbsp;</span></label><label class="form-label" style="margin-top:1px;margin-left:5px;">On at night</label></div>
+                        <small id="wifi-night-status"></small>
+                    </div>
                 </div>
                 <div class="card-footer">
                     <div class="btn-group" role="group"><button class="btn btn-danger btn-sm" id="wifi-configure-cancel" type="button" style="margin-right:20px">Cancel</button><button class="btn btn-success btn-sm" id="wifi-configure-submit" type="button">Save</button></div>

@@ -270,6 +270,16 @@ volatile uint8_t oledScreenSeconds = OLED_SCREEN_SECONDS_DEFAULT;
 
 String oledScreenSecondsSet(const String &value);  // below, with the OLED screens
 
+// WiFi at night (2026-12-11, Ari: in summer the battery is in float by 10 am, so there's no reason to cut WiFi at
+// night; in winter there may be). Off (the default) = the old behaviour: WiFi only in FULL_MODE with enough sun.
+// On = WiFi stays up at night and when cloudy too, as long as the battery is above the on-demand floor
+// (sleepingVoltage() + WIFI_ON_DEMAND_FLOOR_MARGIN_V) - SLEEP and COMMA still drop it. Set on the web page's WiFi
+// Config panel (formName SetWifiNight), kept in Preferences "gloria"/"wifiNight". A single bool, so the web task
+// can write it and loop() read it directly.
+volatile bool wifiAtNight = false;
+void wifiAtNightLoad();
+String wifiAtNightSet(const String &value);
+
 // Main-screen cards for RS485 values (2026-12-07, Ari: once configured the converter's terminals and the
 // ultrasonic must show on the main screen, chosen with a "Show on main screen" checkbox). Kept as one JSON object
 // in Preferences "gloria"/"mainCards", keyed "<address>.<terminal>" for a converter terminal, "<address>" for a
@@ -323,6 +333,8 @@ public:
         request->send(response);
       } else if (formName == "GetDisplay") {
         request->send(200, "application/json", String("{\"screenSec\":") + oledScreenSeconds + "}");
+      } else if (formName == "GetWifiNight") {
+        request->send(200, "application/json", String("{\"on\":") + (wifiAtNight ? "true" : "false") + "}");
       } else {
         request->send(400, "text/plain", "Unknown formName");
       }
@@ -334,6 +346,7 @@ public:
       if (formName == "SetPumpRule" && pumpRuleSetter) err = pumpRuleSetter(param(request, "rule"), code);
       else if (formName == "ClearPumpFault" && pumpFaultClearer) err = pumpFaultClearer(code);
       else if (formName == "SetDisplay") err = oledScreenSecondsSet(param(request, "screenSec"));
+      else if (formName == "SetWifiNight") err = wifiAtNightSet(param(request, "on"));
       // RS485 sensors: none of these can drive the pump, so no authenticator code
       else if (formName == "ScanSensors") { rs485Bus.requestScan(param(request, "full") == "1"); err = ""; }
       else if (formName == "ForgetSensor") { rs485Bus.requestForget((uint8_t)param(request, "i").toInt()); err = ""; }
@@ -2072,10 +2085,10 @@ bool wifiOnDemandActive() {
 }
 
 // Active and the battery (under load) still above the floor - see WIFI_ON_DEMAND_FLOOR_MARGIN_V.
+bool batteryAboveWifiFloor();  // below
+
 bool wifiOnDemandAllowed() {
-  if (!wifiOnDemandActive()) return false;
-  if (!foundBatteryMonitor || batteryPowerManager == nullptr || langleyData.batteryVoltage <= 0) return true;  // not read yet
-  return langleyData.batteryVoltage >= batteryPowerManager->sleepingVoltage() + WIFI_ON_DEMAND_FLOOR_MARGIN_V;
+  return wifiOnDemandActive() && batteryAboveWifiFloor();
 }
 
 // The forecast relayed by Annabelle is under WEATHER_FRESH_SECONDS old (RTC time, so it survives
@@ -2086,9 +2099,19 @@ bool weatherIsFresh() {
   return age >= 0 && age < WEATHER_FRESH_SECONDS;
 }
 
+// Battery (under load) at or above the on-demand floor - true while it hasn't been read yet.
+bool batteryAboveWifiFloor() {
+  if (!foundBatteryMonitor || batteryPowerManager == nullptr || langleyData.batteryVoltage <= 0) return true;
+  return langleyData.batteryVoltage >= batteryPowerManager->sleepingVoltage() + WIFI_ON_DEMAND_FLOOR_MARGIN_V;
+}
+
 bool wifiAllowed() {
   if (wifiOnDemandAllowed()) return true;
   if (codeTimeNow() < (long)wifiAutoSuppressedUntil) return false;  // not right after an explicit "off"
+  // WiFi at night on: NO_LED (night) and CLOUDY keep it too, battery permitting - see wifiAtNight
+  if (wifiAtNight && batteryAboveWifiFloor()
+      && (langleyData.operatingStatus == OPERATING_STATUS_FULL_MODE || langleyData.operatingStatus == OPERATING_STATUS_CLOUDY
+          || langleyData.operatingStatus == OPERATING_STATUS_NO_LED)) return true;
   if (langleyData.operatingStatus != OPERATING_STATUS_FULL_MODE) return false;
   // Real measured input voltage (bench supply / adapter) means power is available regardless of
   // what the astronomical estimate thinks - same reasoning as updateOperatingMode().
@@ -2764,6 +2787,24 @@ String oledScreenSecondsSet(const String &value) {
   Preferences p;
   p.begin("gloria", false);
   p.putUChar("screenSec", (uint8_t)v);
+  p.end();
+  return "";
+}
+
+// WiFi at night (wifiAtNight above)
+void wifiAtNightLoad() {
+  Preferences p;
+  p.begin("gloria", true);
+  wifiAtNight = p.getBool("wifiNight", false);
+  p.end();
+}
+
+String wifiAtNightSet(const String &value) {
+  if (value != "0" && value != "1") return "on must be 0 or 1";
+  wifiAtNight = value == "1";
+  Preferences p;
+  p.begin("gloria", false);
+  p.putBool("wifiNight", wifiAtNight);
   p.end();
   return "";
 }
@@ -3667,6 +3708,7 @@ void setup() {
   batteryAlarmLoad();
   chargeVoltsLoad();
   oledScreenSecondsLoad();
+  wifiAtNightLoad();
   if (debug) Serial.println("Pump rule: " + pumpRuleToJson(pumpRule));
   // Only one function so far (0000x); an unassigned position still runs it, so the no-flow protection keeps its meter
   attachInterrupt(digitalPinToInterrupt(FLOW_PIN), flowPulseISR, FALLING);
@@ -4391,6 +4433,16 @@ void loop() {
     } else if (command.startsWith("RestartWifi")) {
       startWifi();
       Serial.println("Ok-RestartWifi");
+      Serial.flush();
+    } else if (command.startsWith("SetWifiNight")) {
+      // SetWifiNight#0 / SetWifiNight#1 - same as the WiFi Config panel's At night switch
+      String e = wifiAtNightSet(generalFunctions.getValue(command, '#', 1));
+      if (e.length()) Serial.println("Failure-SetWifiNight-" + e);
+      else Serial.println(wifiAtNight ? F("Ok-SetWifiNight-on") : F("Ok-SetWifiNight-off"));
+      Serial.flush();
+    } else if (command.startsWith("GetWifiNight")) {
+      Serial.println(wifiAtNight ? F("on") : F("off"));
+      Serial.println(F("Ok-GetWifiNight"));
       Serial.flush();
     } else {
       Serial.println("Failure-Command Not Found-" + command);

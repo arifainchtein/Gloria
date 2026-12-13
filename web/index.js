@@ -89,6 +89,25 @@ $(document).on('click', '#wifi-config-icon', function() {
     }
 });
 
+// WiFi at night (Gloria's /GloriaServlet, GetWifiNight / SetWifiNight) - saved as soon as it's flipped
+function loadWifiNight() {
+    $('#wifi-night-status').text('');
+    $.ajax({
+        type: 'GET', url: '/GloriaServlet', data: {formName: 'GetWifiNight'}, dataType: 'json',
+        success: function(d) { if (d) $('#wifi-night-switch').prop('checked', !!d.on); }
+    });
+}
+$(document).on('click', '#wifi-config-icon', loadWifiNight);
+
+$(document).on('change', '#wifi-night-switch', function() {
+    var on = $(this).is(':checked');
+    $.ajax({
+        type: 'POST', url: '/GloriaServlet', data: {formName: 'SetWifiNight', on: on ? 1 : 0},
+        success: function() { $('#wifi-night-status').text(on ? 'Saved: WiFi stays on at night' : 'Saved: WiFi off at night'); },
+        error: function(x, t, e) { $('#wifi-night-switch').prop('checked', !on); ajaxError(x, t, e); }
+    });
+});
+
 $(document).on('click', '#wifi-configure-cancel', function() {
     refreshScreen();
 });
