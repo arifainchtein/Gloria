@@ -1441,6 +1441,9 @@ function showFlowInfo(fillInputs) {
         $('#flow-meter').html(h + '<option value=""' + (preset ? '' : ' selected') + '>Calibrated / other</option>');
         $('#flow-q').val(Number(q).toFixed(3)).removeClass('conv-dirty');
     }
+    var pin = st.flowPin === 32 ? 32 : 23;
+    $('#flow-pin-label').text(pin === 32 ? 'J6 pin 2' : 'J6 pin 1');
+    if (fillInputs || !$('#flow-pin').hasClass('conv-dirty')) $('#flow-pin').val(String(pin)).removeClass('conv-dirty');
     if (st.cal) {
         $('#flow-cal-count').text(st.cal.pulses + ' pulses counted in ' + pumpAge(st.cal.sec) + (st.cal.pulses ? '' : ' - is the water running?'));
         $('#flow-cal-idle').hide(); $('#flow-cal-running').show();
@@ -1482,6 +1485,13 @@ $(document).on('change', '#flow-meter', function() { if ($(this).val()) $('#flow
 $(document).on('click', '#flow-q-save', function() {
     $('#flow-q').removeClass('conv-dirty');
     flowPost({formName: 'SetFlowQ', q: $('#flow-q').val()}, 'Flow meter saved');
+});
+$(document).on('change', '#flow-pin', function() { $(this).addClass('conv-dirty'); });
+$(document).on('click', '#flow-pin-save', function() {
+    var pin = $('#flow-pin').val();
+    if (pin === '32' && !confirm('GPIO32 is the RS485 TX: the RS485 sensors stop working. Gloria restarts. Continue?')) return;
+    $('#flow-pin').removeClass('conv-dirty');
+    flowPost({formName: 'SetFlowPin', pin: pin}, 'Saved - Gloria is restarting, reload the page in a few seconds');
 });
 $(document).on('click', '#flow-cal-start', function() {
     flowPost({formName: 'CalibrateGloriaFlow', action: 'start'}, 'Calibration started: let the water run into the bucket');

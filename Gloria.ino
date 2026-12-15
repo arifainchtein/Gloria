@@ -295,6 +295,7 @@ void mainCardsLoad();  // below, after oledScreenSecondsSet()
 String mainCardSet(const String &key, const String *show, const String *name, const String *empty, const String *full);
 // Gloria's own flow meter (GPIO23), the cog on the Flow card (2026-12-09) - below, after updateFlow()
 String flowWebSetQ(const String &q);
+String flowPinSet(const String &value);  // 23 or 32, below with the flow meter
 String flowWebCalibrate(const String &action, const String &litres);
 extern volatile bool flowTotalResetPending;  // the Volume card's Reset, applied by loop()
 String batteryAlarmWebSet(const String &c);    // the power panel's battery alarm temperature (2026-12-10)
@@ -379,6 +380,8 @@ public:
           given[k] = wp ? &v[k] : nullptr;
         }
         err = mainCardSet(param(request, "key"), given[0], given[1], given[2], given[3]);
+      } else if (formName == "SetFlowPin") {  // 23 or 32; Gloria restarts to apply it
+        err = flowPinSet(param(request, "pin"));
       } else if (formName == "SetFlowQ") {
         // Gloria's own flow meter: q (pulses/s per L/min). Only the reading changes (the no-flow protection looks
         // for any pulse), so no authenticator code - the same as the converter's flow meters.
@@ -1118,7 +1121,30 @@ void pollGloriaInputs() {
 // ============================================================
 // Pump control - the user's rule for AUTO, START for MANUAL, and the protections. See GloriaPumpRule.h.
 // ============================================================
-#define FLOW_PIN SENSOR_J6P1_PIN  // flow meter on GPIO23, terminal J6 pin 1 (JP2 closed, JP4 open)
+// Flow meter pin, per device (Preferences "gloria"/"flowPin", 2026-12-15): GPIO23 (J6 pin 1, JP2 closed, JP4 open) by
+// default, or GPIO32 (J6 pin 2, JP1 closed, JP3 open) when the JP2 path is broken - DampPump's J6 pin 1 stayed at
+// 0 V with JP2 closed, so its meter moved to GPIO32. GPIO32 is the RS485 TX, so the RS485 sensors are off then.
+// Set with SetFlowPin#23|32 or the Flow card's cog; Gloria restarts to apply it.
+uint8_t flowPin = SENSOR_J6P1_PIN;
+volatile bool flowPinRestartPending = false;
+bool rs485Enabled() { return flowPin != RS485_TX_PIN; }
+void flowPinLoad() {
+  Preferences p;
+  p.begin("gloria", true);
+  uint8_t v = p.getUChar("flowPin", SENSOR_J6P1_PIN);
+  p.end();
+  flowPin = v == RS485_TX_PIN ? RS485_TX_PIN : SENSOR_J6P1_PIN;
+}
+String flowPinSet(const String &value) {
+  int v = value.toInt();
+  if (v != SENSOR_J6P1_PIN && v != RS485_TX_PIN) return "flow pin must be 23 or 32";
+  Preferences p;
+  p.begin("gloria", false);
+  p.putUChar("flowPin", (uint8_t)v);
+  p.end();
+  if (v != flowPin) flowPinRestartPending = true;  // loop() restarts: the interrupt and the RS485 UART are set at boot
+  return "";
+}
 volatile uint32_t flowPulses = 0;
 void IRAM_ATTR flowPulseISR() {
   flowPulses++;
@@ -1899,6 +1925,7 @@ void fillPumpData(JsonDocument &json) {
   st["totalSince"] = flowTotalSince;  // the Volume card's last Reset, epoch s (0 = not known)
   st["pulses"] = (uint32_t)flowPulses;  // since boot
   st["q"] = flowQNow();
+  st["flowPin"] = flowPin;
   if (flowCalActive) {
     JsonObject cal = st["cal"].to<JsonObject>();
     cal["pulses"] = (uint32_t)(flowPulses - flowCalStartPulses);
@@ -3793,10 +3820,12 @@ void setup() {
   wifiAtNightLoad();
   if (debug) Serial.println("Pump rule: " + pumpRuleToJson(pumpRule));
   // Only one function so far (0000x); an unassigned position still runs it, so the no-flow protection keeps its meter
-  attachInterrupt(digitalPinToInterrupt(FLOW_PIN), flowPulseISR, FALLING);
+  flowPinLoad();
+  attachInterrupt(digitalPinToInterrupt(flowPin), flowPulseISR, FALLING);
+  if (debug) Serial.printf("Flow meter on GPIO%u%s\n", flowPin, rs485Enabled() ? "" : " - RS485 sensors off (GPIO32 is their TX)");
   // RS485 sensors on GPIO33/32/18. A deep-sleep wake reads the remembered sensors and scans later.
   rs485Bus.debug = debug;
-  rs485Bus.begin(esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED);
+  if (rs485Enabled()) rs485Bus.begin(esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED);
   pollGloriaInputs();  // so autoMode() reads the switch from the start
   delay(SWITCH_DEBOUNCE_MS + 5);
   pollGloriaInputs();
@@ -3994,7 +4023,13 @@ void loop() {
   relayApplyWebRequest();        // the web page's Relay switch
 
   pollGloriaInputs();  // START and AUTO/MANUAL, debounced
-  rs485Bus.poll();     // RS485 sensors, non-blocking
+  if (rs485Enabled()) rs485Bus.poll();  // RS485 sensors, non-blocking (off when the flow meter has GPIO32)
+  if (flowPinRestartPending) {
+    flowTotalSave();
+    Serial.printf("Flow meter moved to GPIO%u: restarting\n", flowPin == RS485_TX_PIN ? SENSOR_J6P1_PIN : RS485_TX_PIN);
+    delay(1500);  // the web page gets its answer first
+    ESP.restart();
+  }
 
   // Valentino PCB has no pull-up on RTC_CLK_OUT (GPIO34 is input-only, internal pull-up
   // silently ignored). Fall back to millis() so the 1Hz cadence works regardless.
@@ -4238,6 +4273,11 @@ void loop() {
     } else if (command.startsWith("ResetFlowTotal")) {
       flowTotalReset();
       Serial.println(F("Ok-ResetFlowTotal"));
+    } else if (command.startsWith("SetFlowPin")) {
+      // SetFlowPin#23|32: the flow meter's GPIO (32 turns the RS485 sensors off); restarts to apply it
+      String e = flowPinSet(generalFunctions.getValue(command, '#', 1));
+      if (e.length()) Serial.printf("Failure-SetFlowPin %s\n", e.c_str());
+      else Serial.printf("Ok-SetFlowPin %s\n", generalFunctions.getValue(command, '#', 1).c_str());
     } else if (command.startsWith("SetFlowQ")) {
       // SetFlowQ#<q>: Gloria's own flow meter on GPIO23, pulses/s per L/min
       String e = flowWebSetQ(generalFunctions.getValue(command, '#', 1));
