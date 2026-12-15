@@ -1396,7 +1396,7 @@ String pumpRuleParse(const String &json, PumpRule &out) {
   if (deserializeJson(doc, json)) return "not valid JSON";
   PumpRule r;
   r.staleSec = doc["stale"] | 600;
-  r.dryRunSec = doc["dryRunSec"] | 5;
+  r.dryRunSec = doc["dryRunSec"] | 30;
   r.manualMin = doc["manualMin"] | 30;
   r.manualMinV = doc["manualMinV"] | 12.0f;
   r.qfactor = doc["qfactor"] | 4.5f;
@@ -1465,6 +1465,16 @@ String pumpRuleSet(const String &json) {
   gloriaPrefs.putString("rule", pumpRuleToJson(pumpRule));
   gloriaPrefs.end();
   return "";
+}
+
+// Seconds left before the no-flow protection stops the pump (dryRunSec, 30 by default: the water takes a while
+// to reach a flow meter far from the pump - 30 m of pipe, 2026-12-15), or -1 when it is not counting (pump off,
+// SW1 open, or water flowing). Shown as a countdown on the OLED.
+int pumpNoFlowSecLeft() {
+  if (!pumpRelayOn || pumpDryRunFault || flowRateLpm > 0) return -1;
+  if (foundSw1Sense && !emergencyClosed) return -1;
+  uint32_t waited = (millis() - flowZeroSinceMs) / 1000;
+  return waited < pumpRule.dryRunSec ? (int)(pumpRule.dryRunSec - waited) : 0;
 }
 
 void pumpSet(bool on, PumpReason reason) {
@@ -2959,8 +2969,12 @@ static void oledScreenPump() {
   display.println(line);
   snprintf(line, sizeof(line), "Main sw %s", foundSw1Sense ? (emergencyClosed ? "on" : "OFF") : "not read");
   display.println(line);
+  int noFlowLeft = pumpNoFlowSecLeft();
   if (pumpDryRunFault) display.println("NO FLOW: press START");
-  else if (pumpDataStale) display.println("Rule data stale");
+  else if (noFlowLeft >= 0) {
+    snprintf(line, sizeof(line), "No flow: stop in %3ds", noFlowLeft);
+    display.println(line);
+  } else if (pumpDataStale) display.println("Rule data stale");
   else if (pumpRule.solarPump && pumpSunPct() >= 0) {
     snprintf(line, sizeof(line), "Sun %d%% (needs %u%%)", pumpSunPct(), pumpRule.sunMinPct);
     display.println(line);
@@ -3101,7 +3115,10 @@ static void oledScreenComms() {
 
 void updateDisplays() {
   if (awakeDark || !foundOled || !shieldPowered) return;  // awake and dark: the screen stays off
-  if (millis() - oledScreenSinceMs >= oledScreenSeconds * 1000UL) {
+  if (pumpNoFlowSecLeft() >= 0) {  // waiting for the water to reach the flow meter: hold the pump screen's countdown
+    oledScreen = 0;
+    oledScreenSinceMs = millis();
+  } else if (millis() - oledScreenSinceMs >= oledScreenSeconds * 1000UL) {
     if (oledScreenSinceMs != 0) oledScreen = (oledScreen + 1) % OLED_SCREEN_COUNT;
     oledScreenSinceMs = millis();
   }

@@ -25,7 +25,7 @@
 //   - MANUAL mode: START toggles the pump; it stops after "manualMin" minutes or below "manualMinV"
 //
 // Stored as JSON in Preferences ("gloria"/"rule"), set with the serial command SetPumpRule#<json>:
-//   {"stale":600,"dryRunSec":5,"manualMin":30,"manualMinV":12.0,"qfactor":4.5,"autoWhenLow":false,
+//   {"stale":600,"dryRunSec":30,"manualMin":30,"manualMinV":12.0,"qfactor":4.5,"autoWhenLow":false,
 //    "start":[{"t":"daffodil","d":"Pool","f":"levelPct","op":"<","v":90},
 //             {"t":"daffodil","d":"Pool","f":"levelPct","op":">","v":60}],
 //    "stop":[{"t":"daffodil","d":"Pool","f":"levelPct","op":">=","v":95}]}
@@ -127,7 +127,7 @@ struct PumpRule {
   uint8_t stopCount = 0;
   PumpCondition stop[PUMP_RULE_MAX_CONDITIONS];
   uint16_t staleSec = 600;
-  uint8_t dryRunSec = 5;
+  uint8_t dryRunSec = 30;  // the flow meter can be far from the pump (30 m of pipe)
   uint16_t manualMin = 30;
   float manualMinV = 12.0f;
   float qfactor = 4.5f;
@@ -156,6 +156,6 @@ enum PumpReason {
 };
 
 // No conditions: the user adds them from the devices Gloria hears (nothing is assumed to exist).
-#define PUMP_RULE_DEFAULT "{\"stale\":600,\"dryRunSec\":5,\"manualMin\":30,\"manualMinV\":12.0,\"qfactor\":4.5,\"autoWhenLow\":false,\"solarPump\":false,\"sunMinPct\":20,\"start\":[],\"stop\":[]}"
+#define PUMP_RULE_DEFAULT "{\"stale\":600,\"dryRunSec\":30,\"manualMin\":30,\"manualMinV\":12.0,\"qfactor\":4.5,\"autoWhenLow\":false,\"solarPump\":false,\"sunMinPct\":20,\"start\":[],\"stop\":[]}"
 
 #endif
