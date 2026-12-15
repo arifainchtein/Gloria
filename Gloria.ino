@@ -94,7 +94,7 @@
 // ============================================================
 // Firmware version, shown on the OLED splash at boot and printed on serial. Matches the factory's release number
 // (Release v<N> commits, GitHub release <N>): bump it before each export. v5 was the last release before this was added.
-#define FIRMWARE_VERSION 19
+#define FIRMWARE_VERSION 26
 
 #define LED_DATA_PIN 16        // WS2812B chain data through R9 330
 #define PUMP_RELAY_PIN 17      // Q3 gate; HIGH = relay on = pump allowed to run (NC opens). Only closes if SW1 is closed
@@ -1515,10 +1515,16 @@ void pumpSet(bool on, PumpReason reason) {
   pumpReason = reason;
 }
 
-// Pulses counted by flowPulseISR over the time since the last call (about 1 s, from loop()'s tick)
+// Pulses counted by flowPulseISR over the time since the last call (about 1 s, from loop()'s tick).
+// At least FLOW_RATE_MIN_MS between readings (2026-12-15): loop()'s tick fires on the RTC's 1 Hz interrupt OR 1000 ms
+// of millis(), and when the two drift past each other they fire a few ms apart. That window then held 0 pulses (the
+// web page showed 0 L/min with the water running) or 1-2 pulses (2 in 0.1 s = 30 L/min at q 0.55 - the 31.4 L/min
+// Annabelle's diagram showed for DamPump, whose real flow was about 8). A short call now waits for the next one.
+#define FLOW_RATE_MIN_MS 900
 void updateFlow() {
   static uint32_t lastPulses = 0, lastMs = 0;
   uint32_t now = millis();
+  if (lastMs != 0 && now - lastMs < FLOW_RATE_MIN_MS) return;
   uint32_t pulses = flowPulses;
   uint32_t d = pulses - lastPulses;
   lastPulses = pulses;
@@ -1936,6 +1942,17 @@ void fillPumpData(JsonDocument &json) {
   st["fault"] = pumpDryRunFault;
   st["sunPct"] = pumpSunPct();  // -1 = not known (no GPS or clock)
   st["sunLow"] = pumpSunTooLow();
+  // Today's sun as pumpSunPct() works it out, every 10 min from 00:00 (144 values, local RTC time), so the web page
+  // can say when the sun drops below the "needs a sun of at least" % tonight for whatever % is typed (2026-12-15)
+  if (pumpSunPct() >= 0) {
+    JsonArray curve = st["sunCurve"].to<JsonArray>();
+    RTCInfoRecord r = currentTimerRecord;
+    for (uint16_t i = 0; i < 144; i++) {
+      r.hour = i / 6;
+      r.minute = (i % 6) * 10;
+      curve.add((int)(solarInfo->calculateActualPower(r).efficiency * 100 + 0.5));
+    }
+  }
   if (pumpReason == PUMP_OFF_NO_FLOW_RETRY && !pumpRelayOn) {
     uint32_t waited = (millis() - solarNoFlowAtMs) / 1000;
     st["retrySec"] = waited < SOLAR_PUMP_RETRY_MIN * 60UL ? SOLAR_PUMP_RETRY_MIN * 60UL - waited : 0;
@@ -3260,6 +3277,21 @@ bool langleyTxSample(int16_t &batteryDraw_mA, uint16_t &battery_mV) {
   return true;
 }
 
+// The flow in the LoRa packet (2026-12-15): the average since the last packet that went out, not the 1 s reading
+// (flowRateLpm, kept for the OLED, the web page and the no-flow protection). A 1 s window at a YF-G1's few pulses a
+// second swings by a quarter either way, and the receivers show one packet's value until the next. Pump off: 0.
+uint32_t flowSentPulses = 0, flowSentMs = 0;  // at the last packet sent (flowPacketSent)
+float flowRatePacketLpm() {
+  if (!pumpRelayOn || pumpRule.qfactor <= 0) return 0;
+  uint32_t now = millis();
+  if (flowSentMs == 0 || now - flowSentMs < 1000) return flowRateLpm;  // the first packet since boot / wake
+  return (flowPulses - flowSentPulses) / ((now - flowSentMs) / 1000.0f) / pumpRule.qfactor;
+}
+void flowPacketSent() {
+  flowSentPulses = flowPulses;
+  flowSentMs = millis();
+}
+
 // GloriaData from langleyData (power, radio, mode) and the pump state. Sensor readings go separately as
 // SensorSampleRecord (sendSensorSamples).
 GloriaData buildGloriaData() {
@@ -3293,7 +3325,7 @@ GloriaData buildGloriaData() {
   g.pumpFault = pumpDryRunFault ? 1 : 0;
   g.emergencyOpen = mainSwitchOff() ? 1 : 0;  // 0 when SW1 cannot be read, as the pump control assumes
   g.pumpReason = (uint8_t)pumpReason;
-  g.flowRateLpm = flowRateLpm;
+  g.flowRateLpm = flowRatePacketLpm();
   g.flowTotalLitres = flowTotalLitres;
   g.sensorCount = rs485Bus.deviceCount();
   static ModbusSensorDevice devs[MSB_MAX_DEVICES];
@@ -3364,6 +3396,7 @@ uint8_t sendLangleyData(long sleepSeconds = 0) {
   }
 
   if (result != LORA_OK) errorManager.setLoRaError((LoRaError)result, avgRssi);
+  else flowPacketSent();  // the next packet averages the flow from here
 
   LoRa_rxMode();
   statusLeds[1] = relay.on ? CRGB::Blue : CRGB::Green;

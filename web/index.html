@@ -139,6 +139,7 @@
                     <div class="form-check" style="margin-bottom:4px;"><input class="form-check-input" type="checkbox" id="pump-solar"><label class="form-check-label" for="pump-solar">Solar pump (runs only from its own panel)</label></div>
                     <div class="input-group input-group-sm" style="margin-bottom:4px;"><span class="input-group-text">It needs a sun of at least</span><input class="form-control" type="number" id="pump-sunmin" min="1" max="90" step="1"><span class="input-group-text">%</span></div>
                     <div id="pump-sun-now" style="font-size:12px;color:#6c757d;margin-bottom:6px;">Gloria works the sun out from its clock and GPS (and the forecast). Below this AUTO waits for the sun and no flow is not a fault. No flow with the sun up is tried again every 30 min, and only 3 in a row stop it as a fault.</div>
+                    <div id="pump-sun-when" style="font-size:12px;color:#6c757d;margin-bottom:6px;"></div>
                     <div class="input-group input-group-sm" style="margin-bottom:6px;"><span class="input-group-text">MANUAL: stop after</span><input class="form-control" type="number" id="pump-manualmin" min="1" step="1"><span class="input-group-text">min</span></div>
                     <div class="input-group input-group-sm" style="margin-bottom:6px;"><span class="input-group-text">MANUAL: stop below</span><input class="form-control" type="number" id="pump-manualminv" min="9" max="15" step="0.1"><span class="input-group-text">V battery</span></div>
                     <div style="font-size:12px;color:#6c757d;margin-bottom:6px;">The flow meter (its size and calibration) is set with the cog on the Flow card.</div>
@@ -255,6 +256,8 @@
                 <h5 class="card-footer"><span>litres</span><br><span id="gloria-volume-detail" style="font-size:14px;"></span></h5>
                 <button id="gloria-volume-reset" class="btn btn-outline-secondary btn-sm" type="button" style="margin:0 auto 10px auto">Reset</button>
             </div>
+            <!-- one card per value the pump rule uses (2026-12-15), filled by showRuleCards() -->
+            <div id="gloria-rule-cards" style="display:contents;"></div>
             <div id="langley-battery" class="card display-module col-sm-12 col-md-3 col-lg-3 d-none" style="margin-bottom:20px;">
                 <div class="d-inline-flex card-header"><h4 style="margin:auto;">Battery</h4></div>
                 <h1 id="langley-battery-value" style="font-size:80px;">0</h1>

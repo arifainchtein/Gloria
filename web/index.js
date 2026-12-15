@@ -759,7 +759,44 @@ function showPumpCard() {
     $('#gloria-volume-value').text(flowTotalText(st.total));
     $('#gloria-volume-detail').text(flowSinceText(st.totalSince));
     if (fc.show) { show('gloria-flow'); show('gloria-volume'); }
+    showRuleCards();
     if (currentData) showBattery();  // the battery temperature arrives with the pump data
+}
+
+// ---- Main-screen cards for the pump rule (2026-12-15, Ari): one card per value the rule looks at (device + field),
+// its value now, and under it each start / stop condition on it and whether it holds - the "now 92.9 % - holds"
+// of the rule editor, without opening P. Rebuilt with each GetPumpData; hidden while a panel is open.
+function showRuleCards() {
+    var rule = pumpData && pumpData.rule;
+    if (!rule) return;
+    var mainShowing = !$('#wifi-info').hasClass('d-none');
+    var groups = [], byKey = {};
+    ['start', 'stop'].forEach(function(list) {
+        (rule[list] || []).forEach(function(c) {
+            var key = c.t + '|' + c.d + '|' + c.f;
+            if (!byKey[key]) { byKey[key] = {c: c, conds: []}; groups.push(byKey[key]); }
+            byKey[key].conds.push({list: list, c: c});
+        });
+    });
+    var html = groups.map(function(g) {
+        var c = g.c, f = pumpField(c.t, c.f), d = pumpDevice(c.t, c.d);
+        var v = d && !d.stale ? d.values[c.f] : null;
+        var has = v !== null && v !== undefined;
+        var problem = !d ? 'not heard' : d.stale ? 'stale - last heard ' + pumpAge(d.age) + ' ago' : !has ? 'no reading' : '';
+        var lines = g.conds.map(function(x) {
+            var now = pumpConditionNow(x.c);
+            var op = (PUMP_OPS.find(function(o) { return o[0] === x.c.op; }) || [x.c.op, x.c.op])[1];
+            var colour = now.holds === null ? '#9a7400' : now.holds ? '#2e7d32' : '#6c757d';
+            return '<span style="color:' + colour + ';">' + (x.list === 'start' ? 'Start' : 'Stop') + ' if ' + op + ' '
+                + escapeHtml(String(x.c.v)) + (now.holds === null ? '' : now.holds ? ' &#10003;' : ' &#10007;') + '</span>';
+        }).join('<br>');
+        return '<div class="card display-module col-sm-12 col-md-3 col-lg-3 ' + (mainShowing ? 'd-block' : 'd-none') + '" style="margin-bottom:20px;">' +
+            '<div class="d-inline-flex card-header"><h4 style="margin:auto;">' + escapeHtml(c.d + ' ' + (f ? f.label : c.f)) + '</h4></div>' +
+            '<h1 style="font-size:80px;' + (problem ? 'color:#9a7400;' : '') + '">' + (has ? fixed(v, 1) : '-') + '</h1>' +
+            '<h5 class="card-footer"><span>' + escapeHtml(f ? f.units : '') + '</span><br><span style="font-size:14px;">' +
+            (problem ? '<span style="color:#9a7400;">' + escapeHtml(problem) + '</span><br>' : '') + lines + '</span></h5></div>';
+    }).join('');
+    $('#gloria-rule-cards').html(html);
 }
 
 // ---- the nine status LEDs, as the board shows them (updateStatusLed() in Gloria.ino), grouped 4 | 4 | 1
@@ -839,6 +876,7 @@ function pumpEditorRefresh() {
         if (st.retrySec) sunText += ' · no flow, trying again in ' + Math.ceil(st.retrySec / 60) + ' min';
         status.append($('<div>').css('color', st.sunLow ? '#9a7400' : '').text(sunText));
     }
+    pumpShowSunWhen();
     status.append($('<div>').text('Flow ' + fixed(st.flow, 1) + ' L/min · ' + fixed(st.total, 0) + ' L since start-up'));
     $('#pump-clear-fault').toggleClass('d-none', !st.fault);
     ['start', 'stop'].forEach(function(list) {
@@ -865,6 +903,35 @@ function pumpShowDevices() {
         box.append(line);
     });
 }
+
+// Under "It needs a sun of at least X %" (2026-12-15, Ari): when today's sun is at X % by Gloria's own calculation
+// (GetPumpData status.sunCurve, every 10 min from 00:00, local time), for the date and coordinates it has.
+function pumpSunClock(min) {
+    min = Math.round(min);
+    var h = Math.floor(min / 60) % 24, m = min % 60;
+    return (h % 12 || 12) + ':' + String(m).padStart(2, '0') + (h < 12 ? ' am' : ' pm');
+}
+function pumpShowSunWhen() {
+    var el = $('#pump-sun-when');
+    var curve = pumpData && pumpData.status && pumpData.status.sunCurve;
+    var x = parseInt($('#pump-sunmin').val(), 10);
+    if (!curve || !curve.length || isNaN(x)) { el.text(''); return; }
+    // the minute the curve crosses x between two 10-min points (straight line between them)
+    function cross(i) { var a = curve[i], b = curve[i + 1]; return i * 10 + (a === b ? 0 : (x - a) / (b - a) * 10); }
+    var rise = null, set = null;
+    for (var i = 0; i + 1 < curve.length; i++) {
+        if (rise === null && curve[i] < x && curve[i + 1] >= x) rise = cross(i);
+        if (curve[i] >= x && curve[i + 1] < x) set = cross(i);
+    }
+    var lat = currentData ? Number(currentData.latitude) : NaN, lon = currentData ? Number(currentData.longitude) : NaN;
+    var where = isNaN(lat) || isNaN(lon) ? 'Gloria\'s coordinates' : 'coordinates ' + lat.toFixed(4) + ', ' + lon.toFixed(4);
+    var today = new Date().toLocaleDateString(undefined, {day: 'numeric', month: 'short'});
+    if (set === null) { el.text('At ' + x + ' %, given today\'s date (' + today + ') and ' + where + ', the sun does not reach ' + x + ' % today.'); return; }
+    var nowMin = new Date().getHours() * 60 + new Date().getMinutes();
+    el.text('At ' + x + ' %, given today\'s date (' + today + ') and ' + where + ', that would be at ' + pumpSunClock(set)
+        + (set > nowMin ? ' tonight' : ' today (already passed)') + (rise !== null ? ' (the sun gets back to ' + x + ' % at ' + pumpSunClock(rise) + ').' : '.'));
+}
+$(document).on('input change', '#pump-sunmin', function() { pumpShowSunWhen(); });
 
 function pumpShowNow(list, i) {
     var c = pumpEdit[list][i];
@@ -1236,7 +1303,7 @@ function sensorsPost(data, okText) {
 // flow meter's q factor (with a calibration wizard) and the pressure sensor's range. JSON: s.conv = {version, dip,
 // status, uptimeMin, terminals:[{t, type ('-', analog, flow, DS18B20), pulses, totalPulses, ratio, centiC, q,
 // calibrating, fullKPa}]}, values ids flowN / volN / kpaN / tempN; d.calMsg = the last calibration's outcome.
-var FLOW_METERS = [{q: 4.8, name: 'DN25 (1 inch)'}, {q: 0.45, name: 'DN40 (1 1/2 inch)'}, {q: 0.2, name: 'DN50 (2 inch)'}];
+var FLOW_METERS = [{q: 1.05, name: 'YF-G1 DN25 (1 inch)'}, {q: 0.45, name: 'DN40 (1 1/2 inch)'}, {q: 0.2, name: 'DN50 (2 inch)'}];
 var PRESSURE_RANGES = [{kpa: 34.47, name: '0-5 psi (0-34.5 kPa)'}, {kpa: 103.4, name: '0-15 psi (0-103 kPa)'}, {kpa: 206.8, name: '0-30 psi (0-207 kPa)'},
     {kpa: 413.7, name: '0-60 psi (0-414 kPa)'}, {kpa: 689.5, name: '0-100 psi (0-690 kPa)'}, {kpa: 1200, name: '0-1.2 MPa (0-1200 kPa)'}];
 
