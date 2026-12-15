@@ -1195,6 +1195,9 @@ bool pumpDataStale = false;    // all LEDs yellow
 bool pumpDryRunFault = false;  // LED 8 flashes red
 uint32_t pumpOnSinceMs = 0;
 uint32_t flowZeroSinceMs = 0;
+// solarPump (GloriaPumpRule.h): no-flows in a row with the sun up, and when the last one was
+uint8_t solarNoFlowTries = 0;
+uint32_t solarNoFlowAtMs = 0;
 
 const char *pumpReasonText(PumpReason r) {
   switch (r) {
@@ -1208,6 +1211,8 @@ const char *pumpReasonText(PumpReason r) {
     case PUMP_OFF_LOW_BATTERY: return "battery low";
     case PUMP_OFF_MANUAL_TIME: return "time limit";
     case PUMP_OFF_MANUAL_LOW_V: return "battery min";
+    case PUMP_OFF_NO_SUN: return "waiting for sun";
+    case PUMP_OFF_NO_FLOW_RETRY: return "no flow, retry";
     default: return "?";
   }
 }
@@ -1396,6 +1401,10 @@ String pumpRuleParse(const String &json, PumpRule &out) {
   r.manualMinV = doc["manualMinV"] | 12.0f;
   r.qfactor = doc["qfactor"] | 4.5f;
   r.autoWhenLow = doc["autoWhenLow"] | false;
+  r.solarPump = doc["solarPump"] | false;
+  int sunMin = doc["sunMinPct"] | 20;
+  if (sunMin < 1 || sunMin > 90) return "sunMinPct must be 1 to 90";
+  r.sunMinPct = sunMin;
   if (r.staleSec < 30) return "stale must be at least 30 s";
   if (r.dryRunSec < 2) return "dryRunSec must be at least 2";
   if (r.qfactor <= 0) return "qfactor must be above 0";
@@ -1415,6 +1424,8 @@ String pumpRuleToJson(const PumpRule &r) {
   doc["manualMinV"] = r.manualMinV;
   doc["qfactor"] = r.qfactor;
   doc["autoWhenLow"] = r.autoWhenLow;
+  doc["solarPump"] = r.solarPump;
+  doc["sunMinPct"] = r.sunMinPct;
   for (uint8_t list = 0; list < 2; list++) {
     JsonArray a = doc[list == 0 ? "start" : "stop"].to<JsonArray>();
     const PumpCondition *cs = list == 0 ? r.start : r.stop;
@@ -1699,6 +1710,21 @@ void onStartPressed() {
   updateDisplays();
 }
 
+// The sun now as the solar pump sees it: SolarInfo's efficiency in % (the same calculation as Daffodil's
+// PowerManager - updateOperatingMode() refreshes hourlySolarPowerData every loop), -1 when it cannot be known
+// (no GPS, or the clock not set) - then no flow stays a fault.
+int pumpSunPct() {
+  if (solarInfo == nullptr || (latitude == 0 && longitude == 0) || currentTimerRecord.year < 2025) return -1;
+  return (int)(hourlySolarPowerData.efficiency * 100 + 0.5);
+}
+
+// solarPump and the sun known and below sunMinPct
+bool pumpSunTooLow() {
+  if (!pumpRule.solarPump) return false;
+  int sun = pumpSunPct();
+  return sun >= 0 && sun < pumpRule.sunMinPct;
+}
+
 // Once a second from loop()
 void pumpControl() {
   static bool lastAuto = autoMode();
@@ -1718,6 +1744,9 @@ void pumpControl() {
     pumpSet(false, PUMP_OFF_LOW_BATTERY);
     return;
   }
+
+  bool sunLow = pumpSunTooLow();
+  if (sunLow || !pumpRule.solarPump) solarNoFlowTries = 0;  // a new day starts the count again
 
   if (isAuto) {
     if (pumpRule.startCount == 0) {
@@ -1741,9 +1770,15 @@ void pumpControl() {
       pumpSet(false, PUMP_OFF_STALE);
       return;
     }
-    if (pumpRelayOn) {
-      if (anyStop || (pumpRule.stopCount == 0 && !allStart)) pumpSet(false, PUMP_OFF_STOP_RULE);
-    } else if (allStart && !anyStop) {
+    bool wanted = pumpRelayOn ? !(anyStop || (pumpRule.stopCount == 0 && !allStart)) : (allStart && !anyStop);
+    if (wanted && sunLow) {  // the rule wants water, the panel cannot give the power: not a fault
+      pumpSet(false, PUMP_OFF_NO_SUN);
+    } else if (wanted && !pumpRelayOn && pumpReason == PUMP_OFF_NO_FLOW_RETRY
+               && millis() - solarNoFlowAtMs < (uint32_t)SOLAR_PUMP_RETRY_MIN * 60000UL) {
+      // waiting to try again after a no-flow in sun
+    } else if (pumpRelayOn) {
+      if (!wanted) pumpSet(false, PUMP_OFF_STOP_RULE);
+    } else if (wanted) {
       pumpSet(true, PUMP_ON_AUTO);
     } else if (pumpReason != PUMP_OFF_STOP_RULE || !anyStop) {
       pumpSet(false, anyStop ? PUMP_OFF_STOP_RULE : PUMP_IDLE);
@@ -1761,9 +1796,23 @@ void pumpControl() {
     bool relayClosed = !foundSw1Sense || emergencyClosed;
     if (!relayClosed || flowRateLpm > 0) {
       flowZeroSinceMs = millis();
+      if (flowRateLpm > 0) solarNoFlowTries = 0;  // it pumped: earlier no-flows were the sun
     } else if (millis() - flowZeroSinceMs >= (uint32_t)pumpRule.dryRunSec * 1000UL) {
-      pumpDryRunFault = true;
-      pumpSet(false, PUMP_OFF_DRY_RUN);
+      if (pumpRule.solarPump && sunLow) {
+        // not enough sun for the pump (MANUAL - AUTO does not start it then): stop, no fault
+        if (debug) Serial.printf("No flow, sun %d%% < %u%%: not a fault\n", pumpSunPct(), pumpRule.sunMinPct);
+        pumpSet(false, PUMP_OFF_NO_SUN);
+      } else if (pumpRule.solarPump && pumpSunPct() >= 0 && isAuto && ++solarNoFlowTries < SOLAR_PUMP_MAX_TRIES) {
+        // sun up but no flow: clouds, or the pump needs more sun - try again later before calling it a fault
+        if (debug) Serial.printf("No flow, sun %d%%: try %u of %u, again in %u min\n", pumpSunPct(), solarNoFlowTries,
+                                 SOLAR_PUMP_MAX_TRIES, SOLAR_PUMP_RETRY_MIN);
+        solarNoFlowAtMs = millis();
+        pumpSet(false, PUMP_OFF_NO_FLOW_RETRY);
+      } else {
+        pumpDryRunFault = true;
+        solarNoFlowTries = 0;
+        pumpSet(false, PUMP_OFF_DRY_RUN);
+      }
       updateStatusLed();
     }
   }
@@ -1848,6 +1897,12 @@ void fillPumpData(JsonDocument &json) {
   if (flowCalMsg[0]) st["calMsg"] = flowCalMsg;
   st["stale"] = pumpDataStale;
   st["fault"] = pumpDryRunFault;
+  st["sunPct"] = pumpSunPct();  // -1 = not known (no GPS or clock)
+  st["sunLow"] = pumpSunTooLow();
+  if (pumpReason == PUMP_OFF_NO_FLOW_RETRY && !pumpRelayOn) {
+    uint32_t waited = (millis() - solarNoFlowAtMs) / 1000;
+    st["retrySec"] = waited < SOLAR_PUMP_RETRY_MIN * 60UL ? SOLAR_PUMP_RETRY_MIN * 60UL - waited : 0;
+  }
   st["sw1"] = foundSw1Sense ? (emergencyClosed ? "closed" : "open") : "n/a";
   st["applying"] = (bool)pumpRulePendingSet;
   // the status LEDs (updateStatusLed): what each one stands for, "#rrggbb", "#000000" = off
@@ -1981,6 +2036,12 @@ void printPumpStatus() {
                 pumpRelayOn ? "ON" : "off", pumpReasonText(pumpReason), flowRateLpm, flowTotalLitres,
                 foundSw1Sense ? (emergencyClosed ? "closed" : "OPEN") : "n/a", pumpDataStale ? "  DATA STALE" : "",
                 pumpDryRunFault ? "  NO-FLOW FAULT" : "");
+  if (pumpRule.solarPump) {
+    int sun = pumpSunPct();
+    if (sun < 0) Serial.printf("  solar pump: sun not known (GPS or clock not set) - no flow is a fault\n");
+    else Serial.printf("  solar pump: sun %d%%, needs %u%%%s, no-flow tries %u/%u\n", sun, pumpRule.sunMinPct,
+                       sun < pumpRule.sunMinPct ? " (waiting for sun)" : "", solarNoFlowTries, SOLAR_PUMP_MAX_TRIES);
+  }
   const char *names[2] = { "start (all)", "stop (any)" };
   for (uint8_t list = 0; list < 2; list++) {
     const PumpCondition *cs = list == 0 ? pumpRule.start : pumpRule.stop;
@@ -2900,6 +2961,10 @@ static void oledScreenPump() {
   display.println(line);
   if (pumpDryRunFault) display.println("NO FLOW: press START");
   else if (pumpDataStale) display.println("Rule data stale");
+  else if (pumpRule.solarPump && pumpSunPct() >= 0) {
+    snprintf(line, sizeof(line), "Sun %d%% (needs %u%%)", pumpSunPct(), pumpRule.sunMinPct);
+    display.println(line);
+  }
 }
 
 static void oledScreenSensors() {

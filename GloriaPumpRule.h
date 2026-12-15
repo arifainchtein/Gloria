@@ -12,6 +12,15 @@
 //   - a device the rule uses not heard for "stale" seconds: pump off, all LEDs yellow
 //   - pump on and the flow still 0 after "dryRunSec": pump off, LED 8 flashing red, latched until START
 //     is pressed or ClearPumpFault
+//   - solarPump (2026-12-14, Ari: a pump on its own panel, progressive, cannot run without sun): no flow is
+//     not a fault while the sun is weak. Gloria works the sun out from its clock and GPS (SolarInfo efficiency,
+//     ~ sin of the sun's elevation, lowered by the relayed forecast). Below "sunMinPct" AUTO does not start the
+//     pump (and stops it): "waiting for sun", it starts by itself when the sun is back. No flow with the sun
+//     above sunMinPct (clouds, or the pump needs more sun than that): pump off, tried again every
+//     SOLAR_PUMP_RETRY_MIN; only SOLAR_PUMP_MAX_TRIES no-flows in a row with the sun up latch the fault. The
+//     count starts again each time the sun drops below sunMinPct (each evening). In MANUAL, no flow with
+//     the sun below sunMinPct stops the pump without a fault. Clock not set or no GPS: the sun is not known,
+//     and no flow is a fault as before.
 //   - battery in SLEEP or COMMA: pump off (Gloria goes to sleep)
 //   - MANUAL mode: START toggles the pump; it stops after "manualMin" minutes or below "manualMinV"
 //
@@ -24,6 +33,7 @@
 //   (PUMP_RULE_FIELDS), op = < <= > >=, v = the value.
 //   qfactor: flow meter pulses per second per L/min (4.5 for the YF-S201 type, see GloriaTankFlowPumpData.h)
 //   autoWhenLow: which SW2 position is AUTO (pin LOW = AUTO when true) - set when the case is built
+//   solarPump, sunMinPct: see the protections above ("solarPump":false,"sunMinPct":20 when left out)
 //
 // Every packet the rule uses must carry this farm's TOTP code (checked in processLoraPacket()); a device
 // whose packets fail the check never appears in the heard-device table.
@@ -122,7 +132,12 @@ struct PumpRule {
   float manualMinV = 12.0f;
   float qfactor = 4.5f;
   bool autoWhenLow = false;
+  bool solarPump = false;  // the pump runs straight off its own panel: no flow in weak sun is not a fault
+  uint8_t sunMinPct = 20;  // SolarInfo efficiency (%) the pump needs to move water
 };
+
+#define SOLAR_PUMP_RETRY_MIN 30  // solarPump: after a no-flow with the sun up, wait this long before trying again
+#define SOLAR_PUMP_MAX_TRIES 3   // solarPump: no-flows in a row, sun up, that latch the fault
 
 // Why the pump is on or off - shown on the OLED and by GetPumpStatus.
 enum PumpReason {
@@ -135,10 +150,12 @@ enum PumpReason {
   PUMP_OFF_DRY_RUN,      // pump was on with no flow - latched until START / ClearPumpFault
   PUMP_OFF_LOW_BATTERY,  // SLEEP or COMMA
   PUMP_OFF_MANUAL_TIME,  // MANUAL cutoff time reached
-  PUMP_OFF_MANUAL_LOW_V  // MANUAL battery minimum
+  PUMP_OFF_MANUAL_LOW_V,  // MANUAL battery minimum
+  PUMP_OFF_NO_SUN,        // solarPump: the sun is below sunMinPct - starts by itself when it is back
+  PUMP_OFF_NO_FLOW_RETRY  // solarPump: no flow with the sun up - tried again after SOLAR_PUMP_RETRY_MIN
 };
 
 // No conditions: the user adds them from the devices Gloria hears (nothing is assumed to exist).
-#define PUMP_RULE_DEFAULT "{\"stale\":600,\"dryRunSec\":5,\"manualMin\":30,\"manualMinV\":12.0,\"qfactor\":4.5,\"autoWhenLow\":false,\"start\":[],\"stop\":[]}"
+#define PUMP_RULE_DEFAULT "{\"stale\":600,\"dryRunSec\":5,\"manualMin\":30,\"manualMinV\":12.0,\"qfactor\":4.5,\"autoWhenLow\":false,\"solarPump\":false,\"sunMinPct\":20,\"start\":[],\"stop\":[]}"
 
 #endif

@@ -746,6 +746,7 @@ function showPumpCard() {
     $('#gloria-pump-mode').text(st.auto ? 'AUTO' : 'MANUAL');
     var detail = st.fault ? 'stopped: no flow - press START or clear it in the rule (P)'
         : st.stale ? 'data stale - the rule cannot be worked out' : st.reason;
+    if (st.sunLow && !st.fault) detail += ' (sun ' + st.sunPct + ' %)';
     if (st.sw1 === 'open') detail += ' · main switch OFF';
     $('#gloria-pump-detail').text(detail);
     show('gloria-pump');
@@ -815,6 +816,8 @@ function pumpOpenEditor() {
         $('#pump-manualmin').val(pumpEdit.manualMin);
         $('#pump-manualminv').val(Number(pumpEdit.manualMinV).toFixed(1));
         $('#pump-autowhenlow').val(pumpEdit.autoWhenLow ? '1' : '0');
+        $('#pump-solar').prop('checked', !!pumpEdit.solarPump);
+        $('#pump-sunmin').val(pumpEdit.sunMinPct || 20);
         pumpDrawRows('start');
         pumpDrawRows('stop');
         pumpEditorRefresh();
@@ -830,6 +833,12 @@ function pumpEditorRefresh() {
     if (st.stale) status.append($('<div>').css('color', '#9a7400').text('Data stale: a device the rule uses is not heard - pump off'));
     if (st.fault) status.append($('<div>').css('color', '#c62828').text('Stopped: the pump ran with no flow. Clear the fault here or press START.'));
     if (st.sw1 === 'open') status.append($('<div>').css('color', '#c62828').text('Main switch is OFF, pump will not run'));
+    if (pumpEdit.solarPump || (pumpData.rule && pumpData.rule.solarPump)) {
+        var sunText = st.sunPct < 0 ? 'Sun not known (set the GPS and the clock): no flow counts as a fault'
+            : 'Sun now ' + st.sunPct + ' %' + (st.sunLow ? ', below the pump\'s minimum: waiting for sun' : '');
+        if (st.retrySec) sunText += ' · no flow, trying again in ' + Math.ceil(st.retrySec / 60) + ' min';
+        status.append($('<div>').css('color', st.sunLow ? '#9a7400' : '').text(sunText));
+    }
     status.append($('<div>').text('Flow ' + fixed(st.flow, 1) + ' L/min · ' + fixed(st.total, 0) + ' L since start-up'));
     $('#pump-clear-fault').toggleClass('d-none', !st.fault);
     ['start', 'stop'].forEach(function(list) {
@@ -980,12 +989,15 @@ function pumpSave() {
         manualMinV: parseFloat($('#pump-manualminv').val()),
         qfactor: (pumpData && pumpData.status && pumpData.status.q) || pumpEdit.qfactor,  // set with the Flow card's cog
         autoWhenLow: $('#pump-autowhenlow').val() === '1',
+        solarPump: $('#pump-solar').is(':checked'),
+        sunMinPct: parseInt($('#pump-sunmin').val(), 10),
         start: pumpEdit.start, stop: pumpEdit.stop
     };
     if (isNaN(rule.stale) || rule.stale < 60) { pumpMessage('Stale: at least 1 minute', false); return; }
     if (isNaN(rule.dryRunSec) || rule.dryRunSec < 2 || rule.dryRunSec > 255) { pumpMessage('No-flow time: 2 to 255 s', false); return; }
     if (isNaN(rule.manualMin) || rule.manualMin < 1) { pumpMessage('MANUAL time: at least 1 minute', false); return; }
     if (isNaN(rule.manualMinV) || rule.manualMinV < 9 || rule.manualMinV > 15) { pumpMessage('MANUAL battery: 9 to 15 V', false); return; }
+    if (isNaN(rule.sunMinPct) || rule.sunMinPct < 1 || rule.sunMinPct > 90) { pumpMessage('Solar pump sun: 1 to 90 %', false); return; }
     if (isNaN(rule.qfactor) || rule.qfactor <= 0) { pumpMessage('Flow meter factor must be above 0', false); return; }
     var bad = rule.start.concat(rule.stop).find(function(c) { return typeof c.v !== 'number' || isNaN(c.v); });
     if (bad) { pumpMessage('Every condition needs a value', false); return; }
