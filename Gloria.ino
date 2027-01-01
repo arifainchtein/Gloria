@@ -94,7 +94,7 @@
 // ============================================================
 // Firmware version, shown on the OLED splash at boot and printed on serial. Matches the factory's release number
 // (Release v<N> commits, GitHub release <N>): bump it before each export. v5 was the last release before this was added.
-#define FIRMWARE_VERSION 32
+#define FIRMWARE_VERSION 33
 
 #define LED_DATA_PIN 16        // WS2812B chain data through R9 330
 #define PUMP_RELAY_PIN 17      // Q3 gate; HIGH = relay on = pump allowed to run (NC opens). Only closes if SW1 is closed
@@ -270,6 +270,13 @@ volatile uint8_t oledScreenSeconds = OLED_SCREEN_SECONDS_DEFAULT;
 
 String oledScreenSecondsSet(const String &value);  // below, with the OLED screens
 
+// RS485 sensor readings to Annabelle: minutes between rounds (2027-01-01, Ari: 10 was too slow, and it must be a
+// setting). Cog panel (formName SetSampleTime), kept in Preferences "gloria"/"sampleMin". A single byte, as above.
+#define SENSOR_SAMPLE_MINUTES_DEFAULT 5
+#define SENSOR_SAMPLE_MINUTES_MAX 60
+volatile uint8_t sensorSampleMinutes = SENSOR_SAMPLE_MINUTES_DEFAULT;
+String sensorSampleMinutesSet(const String &value);  // below, with the OLED screens
+
 // WiFi at night (2026-12-11, Ari: in summer the battery is in float by 10 am, so there's no reason to cut WiFi at
 // night; in winter there may be). On is the default since 2027-01-01 (Ari: the web page is the only way in once the
 // unit is in the field); a unit where the switch was saved keeps what was saved. Off = WiFi only in FULL_MODE with
@@ -357,6 +364,8 @@ public:
         request->send(response);
       } else if (formName == "GetDisplay") {
         request->send(200, "application/json", String("{\"screenSec\":") + oledScreenSeconds + "}");
+      } else if (formName == "GetSampleTime") {
+        request->send(200, "application/json", String("{\"minutes\":") + sensorSampleMinutes + "}");
       } else if (formName == "GetWifiNight") {
         request->send(200, "application/json", String("{\"on\":") + (wifiAtNight ? "true" : "false") + "}");
       } else {
@@ -369,6 +378,7 @@ public:
       String err = "Unknown formName";
       if (formName == "SetPumpRule" && pumpRuleSetter) err = pumpRuleSetter(param(request, "rule"), code);
       else if (formName == "ClearPumpFault" && pumpFaultClearer) err = pumpFaultClearer(code);
+      else if (formName == "SetSampleTime") err = sensorSampleMinutesSet(param(request, "minutes"));
       else if (formName == "SetDisplay") err = oledScreenSecondsSet(param(request, "screenSec"));
       else if (formName == "SetWifiNight") err = wifiAtNightSet(param(request, "on"));
       // RS485 sensors: none of these can drive the pump, so no authenticator code
@@ -3054,6 +3064,26 @@ String oledScreenSecondsSet(const String &value) {
   return "";
 }
 
+// Minutes between RS485 sensor rounds (sensorSampleMinutes above)
+void sensorSampleMinutesLoad() {
+  Preferences p;
+  p.begin("gloria", true);
+  uint8_t v = p.getUChar("sampleMin", SENSOR_SAMPLE_MINUTES_DEFAULT);
+  p.end();
+  sensorSampleMinutes = constrain(v, 1, SENSOR_SAMPLE_MINUTES_MAX);
+}
+
+String sensorSampleMinutesSet(const String &value) {
+  long v = value.toInt();
+  if (v < 1 || v > SENSOR_SAMPLE_MINUTES_MAX) return "Minutes must be 1 to 60";
+  sensorSampleMinutes = (uint8_t)v;
+  Preferences p;
+  p.begin("gloria", false);
+  p.putUChar("sampleMin", (uint8_t)v);
+  p.end();
+  return "";
+}
+
 // WiFi at night (wifiAtNight above)
 void wifiAtNightLoad() {
   Preferences p;
@@ -3839,7 +3869,7 @@ uint8_t loraSendPacket(const uint8_t *bytes, size_t len) {
 }
 
 // RS485 sensor readings to Annabelle (2026-11-26): one SensorSampleRecord per identified sensor that answered
-// recently, every SENSOR_SAMPLE_INTERVAL_MS (and soon after the first good reading). The rain sensor is also sent on
+// recently, every sensorSampleMinutes (and soon after the first good reading). The rain sensor is also sent on
 // its own (rainOnly, see sendRainSample): when rain starts, every RAIN_SEND_MS while it lasts, and when it is over;
 // its total and today are Gloria's, not the sensor's own count (see rainUpdate). A sensor with role "Soil test" (a bench
 // test of bought soil) is sent as SAMPLE_TEST, so it is never taken for the reference site.
@@ -3847,7 +3877,9 @@ uint8_t loraSendPacket(const uint8_t *bytes, size_t len) {
 // sent unless their main-screen card was unticked; a pressure terminal only when its card is ticked, because one with
 // nothing connected reads like a sensor. With a tank depth set the water level is sent instead of kPa, and for the
 // ultrasonic the level next to its distance. Same sums as tankLevel() / waterLevel() in web/index.js - keep in step.
-#define SENSOR_SAMPLE_INTERVAL_MS (10UL * 60UL * 1000UL)
+// The sensors of a round go SENSOR_SAMPLE_GAP_MS apart (2027-01-01): a second apart, one busy moment on the channel
+// lost several of TopShed's four at once.
+#define SENSOR_SAMPLE_GAP_MS 5000UL
 #define SENSOR_SAMPLE_FIRST_MS (60UL * 1000UL)  // first samples a minute after boot, once the sensors were read
 uint32_t lastSensorSamplesMs = 0;
 uint16_t sensorSampleId = 0;
@@ -3896,15 +3928,15 @@ static void ultrasonicLevel(const ModbusSensorDevice &d, SensorSampleRecord &r) 
   if (c.full > 0 && c.full < c.empty) r.values[3] = constrain((c.empty - d.values[0]) / (c.empty - c.full) * 100.0f, 0.0f, 100.0f);
 }
 
-void sendSensorSamples(bool force = false, bool rainOnly = false) {
+// onlyAddress > 0: that sensor alone
+void sendSensorSamples(bool rainOnly = false, uint8_t onlyAddress = 0) {
+  if (!loraActive) return;
   uint32_t now = millis();
-  bool due = force || (lastSensorSamplesMs == 0 ? now > SENSOR_SAMPLE_FIRST_MS : now - lastSensorSamplesMs >= SENSOR_SAMPLE_INTERVAL_MS);
-  if (!due || !loraActive) return;
-  if (!rainOnly) lastSensorSamplesMs = now ? now : 1;
   static ModbusSensorDevice devs[MSB_MAX_DEVICES];
   uint8_t n = rs485Bus.snapshot(devs);
   for (uint8_t i = 0; i < n; i++) {
     const ModbusSensorDevice &d = devs[i];
+    if (onlyAddress && d.address != onlyAddress) continue;
     if (d.driver < 0 || d.status != MSB_STATUS_OK || d.lastOkMs == 0 || now - d.lastOkMs > 60000UL) continue;
     const ModbusSensorDriver &drv = MODBUS_SENSOR_DRIVERS[d.driver];
     bool isRain = strcmp(drv.id, "irrain") == 0;
@@ -3952,6 +3984,32 @@ void sendSensorSamples(bool force = false, bool rainOnly = false) {
   }
 }
 
+// Every second from loop(): starts a round every sensorSampleMinutes and sends its sensors one at a time. Gloria is
+// awake in every mode but COMMA, so the setting holds at night and under cloud too; only a low battery (SLEEP) keeps
+// to 10 minutes or slower.
+void serviceSensorSamples(bool lowBattery) {
+  static uint8_t queue[MSB_MAX_DEVICES];
+  static uint8_t queued = 0, next = 0;
+  static uint32_t sentMs = 0, gapMs = 0;
+  uint32_t now = millis();
+  if (next >= queued) {
+    uint32_t minutes = sensorSampleMinutes;
+    if (lowBattery && minutes < 10) minutes = 10;
+    if (lastSensorSamplesMs == 0 ? now <= SENSOR_SAMPLE_FIRST_MS : now - lastSensorSamplesMs < minutes * 60000UL) return;
+    lastSensorSamplesMs = now ? now : 1;
+    static ModbusSensorDevice devs[MSB_MAX_DEVICES];
+    queued = rs485Bus.snapshot(devs);
+    next = 0;
+    for (uint8_t i = 0; i < queued; i++) queue[i] = devs[i].address;
+  } else if (now - sentMs < gapMs) {
+    return;
+  }
+  if (next >= queued) return;  // no sensors
+  sendSensorSamples(false, queue[next++]);
+  sentMs = millis();
+  gapMs = SENSOR_SAMPLE_GAP_MS + random(0, 3000);
+}
+
 // Every second from loop(): a rain sample when rain starts, every RAIN_SEND_MS while it lasts, and when it is over
 void sendRainSample() {
   static bool was = false;
@@ -3960,7 +4018,7 @@ void sendRainSample() {
   if (now == was && !(now && millis() - sentMs >= RAIN_SEND_MS)) return;
   was = now;
   sentMs = millis();
-  sendSensorSamples(true, true);
+  sendSensorSamples(true);
 }
 
 // Sends the VitalSignsRecord VITAL_SIGNS_GAP_MS after the data packet (Annabelle has one LoRa
@@ -4155,6 +4213,7 @@ void setup() {
   batteryAlarmLoad();
   chargeVoltsLoad();
   oledScreenSecondsLoad();
+  sensorSampleMinutesLoad();
   wifiAtNightLoad();
   mainCardsLoad();  // pumpFitted / flowFitted
   if (debug) Serial.println("Pump rule: " + pumpRuleToJson(pumpRule));
@@ -4496,8 +4555,8 @@ void loop() {
         if (millis() > VITAL_SIGNS_AWAKE_INTERVAL_MS && millis() - lastVitalSignsMs > VITAL_SIGNS_AWAKE_INTERVAL_MS) {
           sendVitalSigns();
         }
-        sendSensorSamples();
       }
+      serviceSensorSamples(lowBattery);
       sendRainSample();
     }
   }
@@ -4567,7 +4626,7 @@ void loop() {
       rs485Bus.requestForget((uint8_t)generalFunctions.getValue(command, '#', 1).toInt());
       Serial.println(F("Ok-ForgetSensor (found again at the next scan if it is still plugged in)"));
     } else if (command.startsWith("SendSensorSamples")) {
-      sendSensorSamples(true);
+      sendSensorSamples();
       Serial.println(F("Ok-SendSensorSamples"));
     } else if (command.startsWith("SensorRole")) {
       String r = generalFunctions.getValue(command, '#', 2);

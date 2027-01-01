@@ -56,6 +56,11 @@
                         <div class="input-group"><span class="input-group-text">Screen seconds</span><input class="form-control" type="number" min="1" max="60" step="1" id="screen-seconds" value="4"><button class="btn btn-success" id="save-screen-seconds-button" type="button">Save</button></div><small id="screen-seconds-status"></small>
                     </div>
                     <hr>
+                    <div id="sample-config" style="margin-top:5px;margin-bottom:10px">
+                        <h5>Send sensors to Annabelle</h5><p class="form-text">How often the RS485 sensor readings are sent by LoRa. Rain is also sent as soon as it starts.</p>
+                        <div class="input-group"><span class="input-group-text">Every</span><input class="form-control" type="number" min="1" max="60" step="1" id="sample-minutes" value="5"><span class="input-group-text">minutes</span><button class="btn btn-success" id="save-sample-minutes-button" type="button">Save</button></div><small id="sample-minutes-status"></small>
+                    </div>
+                    <hr>
                     <div id="fitted-config" style="margin-top:5px;margin-bottom:10px">
                         <h5>What is connected</h5><p class="form-text">Turn off what this Gloria does not have: it goes from the page, the OLED and the lights. Without a pump the relay stays off. RS485 sensors are not affected.</p>
                         <div class="form-check"><input class="form-check-input" type="checkbox" id="has-pump"><label class="form-check-label" for="has-pump">Pump</label></div>

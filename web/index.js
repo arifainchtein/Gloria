@@ -189,6 +189,22 @@ $(document).on('click', '#system-info-icon', function() {
         type: 'GET', url: '/GloriaServlet', data: {formName: 'GetDisplay'}, dataType: 'json',
         success: function(d) { if (d && d.screenSec) $('#screen-seconds').val(d.screenSec); }
     });
+    $('#sample-minutes-status').text('');
+    $.ajax({
+        type: 'GET', url: '/GloriaServlet', data: {formName: 'GetSampleTime'}, dataType: 'json',
+        success: function(d) { if (d && d.minutes) $('#sample-minutes').val(d.minutes); }
+    });
+});
+
+// How often the RS485 sensors go to Annabelle
+$(document).on('click', '#save-sample-minutes-button', function() {
+    var v = Number($('#sample-minutes').val());
+    if (!Number.isInteger(v) || v < 1 || v > 60) { alert('Enter whole minutes from 1 to 60'); return; }
+    $.ajax({
+        type: 'POST', url: '/GloriaServlet', data: {formName: 'SetSampleTime', minutes: v},
+        success: function() { $('#sample-minutes-status').text('Saved: every ' + v + (v === 1 ? ' minute' : ' minutes')); },
+        error: ajaxError
+    });
 });
 
 $(document).on('click', '#save-screen-seconds-button', function() {
