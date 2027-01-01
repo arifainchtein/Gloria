@@ -94,7 +94,7 @@
 // ============================================================
 // Firmware version, shown on the OLED splash at boot and printed on serial. Matches the factory's release number
 // (Release v<N> commits, GitHub release <N>): bump it before each export. v5 was the last release before this was added.
-#define FIRMWARE_VERSION 30
+#define FIRMWARE_VERSION 31
 
 #define LED_DATA_PIN 16        // WS2812B chain data through R9 330
 #define PUMP_RELAY_PIN 17      // Q3 gate; HIGH = relay on = pump allowed to run (NC opens). Only closes if SW1 is closed
@@ -3527,6 +3527,7 @@ GloriaData buildGloriaData() {
   g.batteryHot = batteryHot ? 1 : 0;
   g.batteryAlarmC = batteryAlarmC;
   g.chargeStage = (uint8_t)chargeStage;  // 2026-12-10: so the Teleonome can show bulk / absorption / float
+  g.notFitted = (pumpFitted ? 0 : 1) | (flowFitted ? 0 : 2);  // Annabelle then leaves them off this unit's card
   return g;
 }
 
