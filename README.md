@@ -133,6 +133,8 @@ Serial commands: `GetSensors`, `ScanSensors` (or `ScanSensors#full`), `ForgetSen
 
 **Tank level from a pressure sensor (2026-12-29).** On the S card, a converter's pressure terminal takes the water depth when full and the sensor's height above the tank bottom (both cm). The page then shows cm and % full instead of kPa, on the S card and the main screen. A sensor output below 0.25 V or above about 4.7 V shows "check the pressure sensor" instead of a level. Kept in `mainCards` as `tank` and `offset` (mm); it is worked out in the page, so the OLED still shows kPa.
 
+**What Annabelle gets (2027-01-01, v32).** Every 10 minutes one `SensorSampleRecord` per RS485 sensor, converters included. A converter's flow and temperature terminals are sent unless their main-screen card is unticked; a pressure terminal is sent only when its card is ticked ("Show on main screen"), because an empty one reads like a sensor. With the tank depth set, the water level in cm and % full goes instead of kPa; the ultrasonic adds its water level once the empty distance is set. What each value is travels in the record's `layout` (`SensorSampleValues.h` in the library). Needs Annabelle 32.
+
 To add a sensor model, add its value list, decode function and one line to `MODBUS_SENSOR_DRIVERS` in `ModbusSensorDrivers.cpp`. Never rename an existing driver id, because found sensors are remembered by it.
 
 ## WiFi at night

@@ -94,7 +94,7 @@
 // ============================================================
 // Firmware version, shown on the OLED splash at boot and printed on serial. Matches the factory's release number
 // (Release v<N> commits, GitHub release <N>): bump it before each export. v5 was the last release before this was added.
-#define FIRMWARE_VERSION 31
+#define FIRMWARE_VERSION 32
 
 #define LED_DATA_PIN 16        // WS2812B chain data through R9 330
 #define PUMP_RELAY_PIN 17      // Q3 gate; HIGH = relay on = pump allowed to run (NC opens). Only closes if SW1 is closed
@@ -297,6 +297,16 @@ String wifiAtNightSet(const String &value);
 volatile bool pumpFitted = true, flowFitted = true;  // from mainCardsJson; written by setup() and the web task
 #define MAIN_CARDS_MAX_JSON 2000
 String mainCardsJson;
+// The RS485 cards' settings again, as plain numbers for loop() (sendSensorSamples): the web task writes the String
+#define CARD_SETTINGS_MAX 16
+struct CardSetting {
+  uint8_t addr, term;  // term 0 = the whole sensor (the ultrasonic)
+  int8_t show;         // -1 = not set: the card's default
+  int32_t tank, offset, empty, full;  // mm
+};
+CardSetting cardSettings[CARD_SETTINGS_MAX];
+uint8_t cardSettingCount = 0;
+portMUX_TYPE cardSettingsMux = portMUX_INITIALIZER_UNLOCKED;
 bool mainCardsLoaded = false;
 
 void mainCardsLoad();  // below, after oledScreenSecondsSet()
@@ -3068,6 +3078,37 @@ static void fittedFromCards() {
   if (deserializeJson(d, mainCardsJson)) return;
   pumpFitted = d["pump"]["show"] | true;
   flowFitted = d["flow"]["show"] | true;
+  CardSetting list[CARD_SETTINGS_MAX];
+  uint8_t n = 0;
+  for (JsonPair kv : d.as<JsonObject>()) {
+    const char *key = kv.key().c_str();
+    int addr = atoi(key);
+    if (addr < 1 || addr > 247 || n >= CARD_SETTINGS_MAX) continue;
+    const char *dot = strchr(key, '.');
+    JsonVariant c = kv.value();
+    CardSetting &s = list[n++];
+    s.addr = addr;
+    s.term = dot ? atoi(dot + 1) : 0;
+    s.show = c["show"].is<bool>() ? (c["show"].as<bool>() ? 1 : 0) : -1;
+    s.tank = c["tank"] | 0;
+    s.offset = c["offset"] | 0;
+    s.empty = c["empty"] | 0;
+    s.full = c["full"] | 0;
+  }
+  portENTER_CRITICAL(&cardSettingsMux);
+  memcpy(cardSettings, list, sizeof(list));
+  cardSettingCount = n;
+  portEXIT_CRITICAL(&cardSettingsMux);
+}
+
+static CardSetting cardSettingOf(uint8_t addr, uint8_t term) {
+  CardSetting s = { addr, term, -1, 0, 0, 0, 0 };
+  portENTER_CRITICAL(&cardSettingsMux);
+  for (uint8_t i = 0; i < cardSettingCount; i++) {
+    if (cardSettings[i].addr == addr && cardSettings[i].term == term) { s = cardSettings[i]; break; }
+  }
+  portEXIT_CRITICAL(&cardSettingsMux);
+  return s;
 }
 
 void mainCardsLoad() {
@@ -3802,10 +3843,58 @@ uint8_t loraSendPacket(const uint8_t *bytes, size_t len) {
 // its own (rainOnly, see sendRainSample): when rain starts, every RAIN_SEND_MS while it lasts, and when it is over;
 // its total and today are Gloria's, not the sensor's own count (see rainUpdate). A sensor with role "Soil test" (a bench
 // test of bought soil) is sent as SAMPLE_TEST, so it is never taken for the reference site.
+// Converters (2027-01-01): what is on each terminal goes in the record's layout. Flow and temperature terminals are
+// sent unless their main-screen card was unticked; a pressure terminal only when its card is ticked, because one with
+// nothing connected reads like a sensor. With a tank depth set the water level is sent instead of kPa, and for the
+// ultrasonic the level next to its distance. Same sums as tankLevel() / waterLevel() in web/index.js - keep in step.
 #define SENSOR_SAMPLE_INTERVAL_MS (10UL * 60UL * 1000UL)
 #define SENSOR_SAMPLE_FIRST_MS (60UL * 1000UL)  // first samples a minute after boot, once the sensors were read
 uint32_t lastSensorSamplesMs = 0;
 uint16_t sensorSampleId = 0;
+
+// false = nothing on this converter to send
+static bool converterSample(const ModbusSensorDevice &d, SensorSampleRecord &r) {
+  for (uint8_t k = 0; k < SENSOR_SAMPLE_VALUES; k++) r.values[k] = NAN;
+  r.layout = 0;
+  for (uint8_t t = 0; t < MSB_CONVERTER_TERMINALS; t++) {
+    const ModbusConverterTerminal &m = d.conv.t[t];
+    CardSetting c = cardSettingOf(d.address, t + 1);
+    if (m.type == MSB_CT_NONE || c.show == 0 || (m.type == MSB_CT_ANALOG && c.show != 1)) continue;
+    float a = NAN, b = NAN;
+    for (uint8_t k = 0; k < d.convValueCount; k++) {  // this terminal's values
+      if (d.convValueRef[k] / MSB_CV_KINDS != t) continue;
+      if (d.convValueRef[k] % MSB_CV_KINDS == MSB_CV_LITRES) b = d.values[k];
+      else a = d.values[k];
+    }
+    uint8_t code = m.type == MSB_CT_FLOW ? SAMPLE_PAIR_FLOW : m.type == MSB_CT_DS18B20 ? SAMPLE_PAIR_TEMPERATURE : SAMPLE_PAIR_PRESSURE;
+    if (m.type == MSB_CT_ANALOG) {
+      if (m.ratio < 500 || m.ratio > 9500) a = NAN;  // unplugged or broken: no reading, not a full tank
+      if (c.tank > 0) {
+        code = SAMPLE_PAIR_LEVEL;
+        if (!isnan(a)) {
+          float cm = max(0.0f, max(0.0f, a * 10.197f) + c.offset / 10.0f);
+          b = constrain(cm / (c.tank / 10.0f) * 100.0f, 0.0f, 100.0f);
+          a = cm;
+        }
+      }
+    }
+    r.layout |= (uint16_t)code << (t * 4);
+    r.values[t * 2] = a;
+    r.values[t * 2 + 1] = b;
+  }
+  r.valueCount = SENSOR_SAMPLE_VALUES;
+  return r.layout != 0;
+}
+
+static void ultrasonicLevel(const ModbusSensorDevice &d, SensorSampleRecord &r) {  // DYPA02_VALUES: distance mm, air temperature
+  CardSetting c = cardSettingOf(d.address, 0);
+  if (c.empty <= 0) return;
+  r.layout = (uint16_t)SAMPLE_PAIR_LEVEL << 4;  // values 2 and 3
+  r.valueCount = 4;
+  if (isnan(d.values[0])) return;
+  r.values[2] = max(0.0f, (c.empty - d.values[0]) / 10.0f);
+  if (c.full > 0 && c.full < c.empty) r.values[3] = constrain((c.empty - d.values[0]) / (c.empty - c.full) * 100.0f, 0.0f, 100.0f);
+}
 
 void sendSensorSamples(bool force = false, bool rainOnly = false) {
   uint32_t now = millis();
@@ -3817,9 +3906,6 @@ void sendSensorSamples(bool force = false, bool rainOnly = false) {
   for (uint8_t i = 0; i < n; i++) {
     const ModbusSensorDevice &d = devs[i];
     if (d.driver < 0 || d.status != MSB_STATUS_OK || d.lastOkMs == 0 || now - d.lastOkMs > 60000UL) continue;
-    // Not sensor converters yet: their values depend on what is on each terminal, which Annabelle cannot tell
-    // from the driver id alone (needs its own record or value ids in the sample)
-    if (modbusIsConverter(d)) continue;
     const ModbusSensorDriver &drv = MODBUS_SENSOR_DRIVERS[d.driver];
     bool isRain = strcmp(drv.id, "irrain") == 0;
     if (rainOnly && !isRain) continue;
@@ -3833,13 +3919,18 @@ void sendSensorSamples(bool force = false, bool rainOnly = false) {
     long age = (long)((now - d.lastOkMs) / 1000);
     r.secondsTime = timeManager.getCurrentTimeInSeconds(currentTimerRecord) - age;
     r.totpcode = secretManager.generateCodeAt(codeTimeNow());
-    r.sampleId = ++sensorSampleId;
     r.kind = d.role == MSB_ROLE_SOIL_TEST ? SAMPLE_TEST : SAMPLE_MONITOR;
     r.role = d.role;
     strncpy(r.driver, drv.id, sizeof(r.driver) - 1);
     r.sensorAddress = d.address;
     r.valueCount = min((int)modbusValueCount(d), SENSOR_SAMPLE_VALUES);
     for (uint8_t k = 0; k < SENSOR_SAMPLE_VALUES; k++) r.values[k] = k < r.valueCount ? d.values[k] : NAN;
+    if (modbusIsConverter(d)) {
+      if (!converterSample(d, r)) continue;
+    } else if (strcmp(drv.id, "dypa02") == 0) {
+      ultrasonicLevel(d, r);
+    }
+    r.sampleId = ++sensorSampleId;
     if (isRain) {  // IRRAIN_VALUES: rain, today, rate, rain10, rain60, wet
       r.values[0] = rain.total / 10.0f;
       r.values[1] = rain.today / 10.0f;
