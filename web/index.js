@@ -1230,6 +1230,10 @@ function showSensorsCard() {
     if (d.scanning) st += ' &middot; <b>scanning ' + d.progress + '%</b>';
     if (d.badReplies) st += ' &middot; <span style="color:#c62828">' + d.badReplies + ' garbled replies (last from address ' + d.lastBadAddress + ', ' + d.lastBadBaud
         + ' baud): two sensors on one address, A/B swapped, or noise</span>';
+    // As GetSensors on serial (2027-01-01): Gloria hears its own requests back through the Clipsall board, so none
+    // heard = the wiring to that board, heard but no sensor = the sensor side
+    if (d.requests) st += '<br><span style="font-size:12px;color:' + (d.echoes ? '#6c757d' : '#c62828') + '">Own echo heard on ' + d.echoes + ' of ' + d.requests + ' requests'
+        + (!d.echoes ? ': check the TX, DE, RX and power wires to the RS485 board' : !d.devices.length ? ': the RS485 board works, check the sensor\'s power and A/B wires' : '') + '</span>';
     $('#sensors-status').html(st);
     if (!$('#sensors-auto-address').is(':focus')) $('#sensors-auto-address').prop('checked', !!d.autoAddress);
     $('#sensors-addr-msg').html(d.addrMsg ? 'Address change: ' + escapeHtml(d.addrMsg) + (d.addrBusy ? ' <b>(running)</b>' : '') : '');

@@ -94,7 +94,7 @@
 // ============================================================
 // Firmware version, shown on the OLED splash at boot and printed on serial. Matches the factory's release number
 // (Release v<N> commits, GitHub release <N>): bump it before each export. v5 was the last release before this was added.
-#define FIRMWARE_VERSION 27
+#define FIRMWARE_VERSION 28
 
 #define LED_DATA_PIN 16        // WS2812B chain data through R9 330
 #define PUMP_RELAY_PIN 17      // Q3 gate; HIGH = relay on = pump allowed to run (NC opens). Only closes if SW1 is closed
@@ -271,12 +271,14 @@ volatile uint8_t oledScreenSeconds = OLED_SCREEN_SECONDS_DEFAULT;
 String oledScreenSecondsSet(const String &value);  // below, with the OLED screens
 
 // WiFi at night (2026-12-11, Ari: in summer the battery is in float by 10 am, so there's no reason to cut WiFi at
-// night; in winter there may be). Off (the default) = the old behaviour: WiFi only in FULL_MODE with enough sun.
+// night; in winter there may be). On is the default since 2027-01-01 (Ari: the web page is the only way in once the
+// unit is in the field); a unit where the switch was saved keeps what was saved. Off = WiFi only in FULL_MODE with
+// enough sun.
 // On = WiFi stays up at night and when cloudy too, as long as the battery is above the on-demand floor
 // (sleepingVoltage() + WIFI_ON_DEMAND_FLOOR_MARGIN_V) - SLEEP and COMMA still drop it. Set on the web page's WiFi
 // Config panel (formName SetWifiNight), kept in Preferences "gloria"/"wifiNight". A single bool, so the web task
 // can write it and loop() read it directly.
-volatile bool wifiAtNight = false;
+volatile bool wifiAtNight = true;
 void wifiAtNightLoad();
 String wifiAtNightSet(const String &value);
 
@@ -2914,7 +2916,7 @@ String oledScreenSecondsSet(const String &value) {
 void wifiAtNightLoad() {
   Preferences p;
   p.begin("gloria", true);
-  wifiAtNight = p.getBool("wifiNight", false);
+  wifiAtNight = p.getBool("wifiNight", true);
   p.end();
 }
 
