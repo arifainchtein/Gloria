@@ -94,7 +94,7 @@
 // ============================================================
 // Firmware version, shown on the OLED splash at boot and printed on serial. Matches the factory's release number
 // (Release v<N> commits, GitHub release <N>): bump it before each export. v5 was the last release before this was added.
-#define FIRMWARE_VERSION 28
+#define FIRMWARE_VERSION 29
 
 #define LED_DATA_PIN 16        // WS2812B chain data through R9 330
 #define PUMP_RELAY_PIN 17      // Q3 gate; HIGH = relay on = pump allowed to run (NC opens). Only closes if SW1 is closed
@@ -291,7 +291,10 @@ String wifiAtNightSet(const String &value);
 // in mm of the pressure sensor above the tank bottom (may be negative, to trim the reading). With tank set the page
 // shows the water level (cm, %) instead of kPa.
 // A key not there yet gets the page's default. Read and written only on the web server task.
+// "pump" {"show":false} = this Gloria has no pump and "flow" {"show":false} = no flow meter of its own (2027-01-01,
+// TopShed: RS485 sensors only). They go from the page, the OLED and the LEDs, and without a pump the relay stays off.
 #define MAIN_CARDS_MAX 24
+volatile bool pumpFitted = true, flowFitted = true;  // from mainCardsJson; written by setup() and the web task
 #define MAIN_CARDS_MAX_JSON 2000
 String mainCardsJson;
 bool mainCardsLoaded = false;
@@ -302,6 +305,9 @@ String mainCardSet(const String &key, const String *show, const String *name, co
 // Gloria's own flow meter (GPIO23), the cog on the Flow card (2026-12-09) - below, after updateFlow()
 String flowWebSetQ(const String &q);
 String flowPinSet(const String &value);  // 23 or 32, below with the flow meter
+// RS485 rain sensor (2027-01-01) - below, after flowTotalSave()
+void rainToJson(JsonObject o);
+volatile bool rainResetPending = false;  // the S card's Reset rain; loop() applies it
 String flowWebCalibrate(const String &action, const String &litres);
 extern volatile bool flowTotalResetPending;  // the Volume card's Reset, applied by loop()
 String batteryAlarmWebSet(const String &c);    // the power panel's battery alarm temperature (2026-12-10)
@@ -336,6 +342,7 @@ public:
         mainCardsLoad();
         JsonDocument cards;
         if (!deserializeJson(cards, mainCardsJson)) json["main"] = cards.as<JsonObject>();
+        rainToJson(json["rain"].to<JsonObject>());
         serializeJson(json, *response);
         request->send(response);
       } else if (formName == "GetDisplay") {
@@ -398,6 +405,9 @@ public:
         err = batteryAlarmWebSet(param(request, "temp"));
       } else if (formName == "ResetFlowTotal") {  // the Volume card's Reset; loop() applies it
         flowTotalResetPending = true;
+        err = "";
+      } else if (formName == "ResetRain") {  // the S card's Reset rain; loop() applies it
+        rainResetPending = true;
         err = "";
       } else if (formName == "CalibrateGloriaFlow") {
         // action start | stop (with litres) | cancel; the outcome is GetPumpData's status.calMsg
@@ -1510,6 +1520,7 @@ int pumpNoFlowSecLeft() {
 }
 
 void pumpSet(bool on, PumpReason reason) {
+  if (!pumpFitted) on = false;  // no pump on this Gloria (START, or a rule sent over serial)
   if (on && !pumpRelayOn) {
     pumpOnSinceMs = millis();
     flowZeroSinceMs = millis();
@@ -1564,6 +1575,101 @@ void flowTotalSave() {
   gloriaPrefs.putFloat("flowTotal", flowTotalLitres);
   gloriaPrefs.putUInt("flowSince", flowTotalSince);
   gloriaPrefs.end();
+}
+
+// ---- RS485 rain sensor (driver "irrain", 2027-01-01) ----
+// The sensor counts 0.1 mm since it was powered and forgets it at a power cut, so Gloria keeps the total, today and
+// yesterday (midnight to midnight, the RTC's local time) in Preferences "gloria"/"rain". Saved with the sensor's own
+// count at the time: rain that fell while only Gloria was off is added when it is back; if both lost power at most the
+// last RAIN_SAVE_MS is lost. All in 0.1 mm. loop() task only, the web page reads.
+#define RAIN_SAVE_MS 60000UL
+#define RAIN_OVER_MS (5UL * 60UL * 1000UL)  // "raining" until this long without another 0.1 mm
+#define RAIN_SEND_MS (5UL * 60UL * 1000UL)  // while it rains, a sample to Annabelle this often
+struct RainRecord {
+  uint32_t total = 0, today = 0, yesterday = 0;
+  int32_t sensorCount = -1;  // the sensor's own count last time, -1 = never read: start from what it shows
+  int32_t day = 0;           // day number of "today", 0 = not known
+  uint32_t lastRain = 0;     // epoch seconds (as langleyData.secondsTime) of the last 0.1 mm, 0 = none yet
+};
+RainRecord rain;
+bool rainChanged = false;
+uint32_t rainLastMs = 0;  // millis() of the last 0.1 mm since boot, 0 = none
+
+bool rainingNow() { return rainLastMs != 0 && millis() - rainLastMs < RAIN_OVER_MS; }
+
+void rainLoad() {
+  RainRecord r;
+  gloriaPrefs.begin("gloria", true);
+  if (gloriaPrefs.getBytesLength("rain") == sizeof(r) && gloriaPrefs.getBytes("rain", &r, sizeof(r)) == sizeof(r)) rain = r;
+  gloriaPrefs.end();
+}
+
+void rainSave() {
+  gloriaPrefs.begin("gloria", false);
+  gloriaPrefs.putBytes("rain", &rain, sizeof(rain));
+  gloriaPrefs.end();
+  rainChanged = false;
+}
+
+// Days since 1970-01-01 of the RTC's local date, 0 when the clock is not set
+int32_t rainDayNumber() {
+  int y = currentTimerRecord.year, m = currentTimerRecord.month, d = currentTimerRecord.date;
+  if (rtcLostPower() || y < 2026 || y > 2099 || m < 1 || m > 12 || d < 1 || d > 31) return 0;
+  y -= m <= 2;
+  int yoe = y - 2000, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  return 11017 + yoe * 365 + yoe / 4 + doy;  // 2000-03-01 is day 11017; no century exception until 2100
+}
+
+// Every second from loop()
+void rainUpdate() {
+  static uint32_t savedMs = 0;
+  if (rainResetPending) {
+    rainResetPending = false;
+    rain.total = rain.today = rain.yesterday = rain.lastRain = 0;  // sensorCount stays: count from here
+    rainLastMs = 0;
+    rainSave();
+  }
+  int32_t day = rainDayNumber();
+  if (day != 0 && day != rain.day) {
+    if (rain.day != 0) {
+      rain.yesterday = day == rain.day + 1 ? rain.today : 0;
+      rain.today = 0;
+    }
+    rain.day = day;
+    rainChanged = true;
+  }
+  float mm = rs485Bus.value("irrain", "rain", 30000UL);
+  if (!isnan(mm)) {
+    int32_t count = (int32_t)lroundf(mm * 10.0f);
+    if (rain.sensorCount < 0) {
+      rain.sensorCount = count;
+      rainChanged = true;
+    } else if (count != rain.sensorCount) {
+      // lower than before = the sensor was off in between and counted from 0 again
+      uint32_t add = count > rain.sensorCount ? count - rain.sensorCount : count;
+      rain.sensorCount = count;
+      rainChanged = true;
+      if (add) {
+        rain.total += add;
+        rain.today += add;
+        rain.lastRain = (uint32_t)langleyData.secondsTime;
+        rainLastMs = millis() ? millis() : 1;
+      }
+    }
+  }
+  if (rainChanged && (savedMs == 0 || millis() - savedMs >= RAIN_SAVE_MS)) {
+    rainSave();
+    savedMs = millis() ? millis() : 1;
+  }
+}
+
+void rainToJson(JsonObject o) {  // mm; lastAgo = seconds since the last 0.1 mm, left out when there was none
+  o["total"] = rain.total / 10.0f;
+  o["today"] = rain.today / 10.0f;
+  o["yesterday"] = rain.yesterday / 10.0f;
+  o["raining"] = rainingNow();
+  long ago = (long)langleyData.secondsTime - (long)rain.lastRain;
+  if (rain.lastRain && ago >= 0) o["lastAgo"] = ago;
 }
 
 void batteryAlarmLoad() {
@@ -1733,7 +1839,7 @@ String flowWebCalibrate(const String &action, const String &litresText) {
 // DYP-A02YY4W RS485 ultrasonic (2026-12-07, e.g. TopShed's trough through the ClipsallJunctionBoxWaterTrough_RS485
 // board): driver "dypa02", factory address 1 at 9600, moved to 10-19 like the other sensors; values: distance mm
 // (NAN when it sees no target) and the sensor's own air temperature. Plug it in after the converters are on 20-35.
-// The rain sensor (due early December) has no driver yet: it will show as unknown until its map is known.
+// The infrared rain sensor is driver "irrain" (2027-01-01); Gloria keeps its totals, see rainUpdate(). GetRain, ResetRain.
 // (rs485 and rs485Bus are declared above GloriaWifiManager, which serves them to the web page)
 
 // START: clears a no-flow fault first; in MANUAL it then toggles the pump. Does nothing else in AUTO.
@@ -2931,6 +3037,13 @@ String wifiAtNightSet(const String &value) {
 }
 
 // Main-screen cards (mainCardsJson above)
+static void fittedFromCards() {
+  JsonDocument d;
+  if (deserializeJson(d, mainCardsJson)) return;
+  pumpFitted = d["pump"]["show"] | true;
+  flowFitted = d["flow"]["show"] | true;
+}
+
 void mainCardsLoad() {
   if (mainCardsLoaded) return;
   Preferences p;
@@ -2938,12 +3051,16 @@ void mainCardsLoad() {
   mainCardsJson = p.isKey("mainCards") ? p.getString("mainCards", "{}") : String("{}");
   p.end();
   mainCardsLoaded = true;
+  fittedFromCards();
 }
 
 // Only the fields given change; an empty name / empty / full / tank / offset removes that field.
 String mainCardSet(const String &key, const String *show, const String *name, const String *empty, const String *full,
                    const String *tank, const String *offset) {
-  if (key != "flow") {  // "flow" = Gloria's own flow meter
+  if (key == "pump") {  // whether this Gloria has a pump
+    // Never by mistake on a unit that runs one: its rule has to be emptied first, which needs the authenticator code
+    if (show && *show != "1" && (pumpRelayOn || pumpRule.startCount)) return "The pump is running or has a start rule: remove the rule under P first";
+  } else if (key != "flow") {  // "flow" = Gloria's own flow meter
     int dot = key.indexOf('.');
     long addr = (dot < 0 ? key : key.substring(0, dot)).toInt();
     long term = dot < 0 ? 0 : key.substring(dot + 1).toInt();
@@ -2993,6 +3110,7 @@ String mainCardSet(const String &key, const String *show, const String *name, co
   serializeJson(d, out);
   if (out.length() > MAIN_CARDS_MAX_JSON) return "Too many main-screen settings";
   mainCardsJson = out;
+  fittedFromCards();
   Preferences p;
   p.begin("gloria", false);
   p.putString("mainCards", out);
@@ -3013,7 +3131,8 @@ static void oledHeader(uint8_t screen) {
   String name = langleyData.devicename[0] && strcmp(langleyData.devicename, "NoData") != 0 ? String(langleyData.devicename)
                                                                                          : String("Gloria");
   if (name.length() > 11) name = name.substring(0, 11);
-  snprintf(h, sizeof(h), "%s %s %u/%u", name.c_str(), t, screen + 1, OLED_SCREEN_COUNT);
+  uint8_t skipped = pumpFitted ? 0 : 1;  // no pump screen without a pump
+  snprintf(h, sizeof(h), "%s %s %u/%u", name.c_str(), t, screen + 1 - skipped, OLED_SCREEN_COUNT - skipped);
   centerText(h, 0);
   display.setTextSize(1);
   display.setCursor(0, 10);
@@ -3048,10 +3167,12 @@ static void oledScreenPump() {
 
 static void oledScreenSensors() {
   char line[22];
-  snprintf(line, sizeof(line), "Flow %5.1f L/min", flowRateLpm);
-  display.println(line);
-  snprintf(line, sizeof(line), "Total %8.1f L", flowTotalLitres);
-  display.println(line);
+  if (flowFitted) {
+    snprintf(line, sizeof(line), "Flow %5.1f L/min", flowRateLpm);
+    display.println(line);
+    snprintf(line, sizeof(line), "Total %8.1f L", flowTotalLitres);
+    display.println(line);
+  }
   snprintf(line, sizeof(line), "RS485 %u sensor%s%s", rs485Bus.deviceCount(), rs485Bus.deviceCount() == 1 ? "" : "s",
            rs485Bus.anyMissing() ? " !" : "");
   display.println(line);
@@ -3091,6 +3212,22 @@ static void oledScreenRs485() {
   }
   for (uint8_t i = 0; i < n && lines < 6; i++) {
     const ModbusSensorDevice &d = devs[i];
+    if (d.status == MSB_STATUS_OK && d.driver >= 0 && strcmp(MODBUS_SENSOR_DRIVERS[d.driver].id, "irrain") == 0) {
+      // Gloria's totals, not the sensor's own count
+      snprintf(line, sizeof(line), "Rain #%u %s", d.address, rainingNow() ? "RAINING" : "dry");
+      display.println(line);
+      if (++lines < 6) {
+        snprintf(line, sizeof(line), " today %8.1f mm", rain.today / 10.0f);
+        display.println(line);
+        lines++;
+      }
+      if (lines < 6) {
+        snprintf(line, sizeof(line), " total %8.1f mm", rain.total / 10.0f);
+        display.println(line);
+        lines++;
+      }
+      continue;
+    }
     const char *id = d.role == MSB_ROLE_RAIN ? "Rain" : d.role == MSB_ROLE_SOIL_REF ? "Soil ref"
                      : d.role == MSB_ROLE_SOIL_TEST ? "Soil test" : d.driver >= 0 ? MODBUS_SENSOR_DRIVERS[d.driver].name : "Unknown";
     if (d.status != MSB_STATUS_OK) {
@@ -3187,6 +3324,7 @@ void updateDisplays() {
     if (oledScreenSinceMs != 0) oledScreen = (oledScreen + 1) % OLED_SCREEN_COUNT;
     oledScreenSinceMs = millis();
   }
+  if (!pumpFitted && oledScreen == 0) oledScreen = 1;
   display.clearDisplay();
   oledHeader(oledScreen);
   switch (oledScreen) {
@@ -3250,10 +3388,10 @@ void updateStatusLed() {
   } else {
     statusLeds[3] = CRGB::Green;
   }
-  if (flowRateLpm > 0) statusLeds[4] = CRGB::Blue;
+  if (flowRateLpm > 0 && flowFitted) statusLeds[4] = CRGB::Blue;
   if (rs485Bus.deviceCount()) statusLeds[5] = rs485Bus.anyMissing() ? CRGB::Red : CRGB::Green;
-  if (foundSw1Sense) statusLeds[6] = emergencyClosed ? CRGB::Green : CRGB(255, 200, 0);
-  statusLeds[7] = autoMode() ? CRGB::Green : CRGB::Blue;
+  if (foundSw1Sense && pumpFitted) statusLeds[6] = emergencyClosed ? CRGB::Green : CRGB(255, 200, 0);
+  if (pumpFitted) statusLeds[7] = autoMode() ? CRGB::Green : CRGB::Blue;
   if (pumpDataStale) statusLeds[8] = CRGB(255, 200, 0);
   if (pumpRelayOn) statusLeds[8] = CRGB::Green;
   if (pumpDryRunFault) statusLeds[8] = CRGB::Red;  // flashes: showStatusLeds / blinkPumpFaultLed
@@ -3628,19 +3766,20 @@ uint8_t loraSendPacket(const uint8_t *bytes, size_t len) {
 }
 
 // RS485 sensor readings to Annabelle (2026-11-26): one SensorSampleRecord per identified sensor that answered
-// recently, every SENSOR_SAMPLE_INTERVAL_MS (and soon after the first good reading). Soil changes slowly; the
-// rain sensor will want its own, faster rule once its driver exists. A sensor with role "Soil test" (a bench
+// recently, every SENSOR_SAMPLE_INTERVAL_MS (and soon after the first good reading). The rain sensor is also sent on
+// its own (rainOnly, see sendRainSample): when rain starts, every RAIN_SEND_MS while it lasts, and when it is over;
+// its total and today are Gloria's, not the sensor's own count (see rainUpdate). A sensor with role "Soil test" (a bench
 // test of bought soil) is sent as SAMPLE_TEST, so it is never taken for the reference site.
 #define SENSOR_SAMPLE_INTERVAL_MS (10UL * 60UL * 1000UL)
 #define SENSOR_SAMPLE_FIRST_MS (60UL * 1000UL)  // first samples a minute after boot, once the sensors were read
 uint32_t lastSensorSamplesMs = 0;
 uint16_t sensorSampleId = 0;
 
-void sendSensorSamples(bool force = false) {
+void sendSensorSamples(bool force = false, bool rainOnly = false) {
   uint32_t now = millis();
   bool due = force || (lastSensorSamplesMs == 0 ? now > SENSOR_SAMPLE_FIRST_MS : now - lastSensorSamplesMs >= SENSOR_SAMPLE_INTERVAL_MS);
   if (!due || !loraActive) return;
-  lastSensorSamplesMs = now ? now : 1;
+  if (!rainOnly) lastSensorSamplesMs = now ? now : 1;
   static ModbusSensorDevice devs[MSB_MAX_DEVICES];
   uint8_t n = rs485Bus.snapshot(devs);
   for (uint8_t i = 0; i < n; i++) {
@@ -3650,6 +3789,8 @@ void sendSensorSamples(bool force = false) {
     // from the driver id alone (needs its own record or value ids in the sample)
     if (modbusIsConverter(d)) continue;
     const ModbusSensorDriver &drv = MODBUS_SENSOR_DRIVERS[d.driver];
+    bool isRain = strcmp(drv.id, "irrain") == 0;
+    if (rainOnly && !isRain) continue;
     SensorSampleRecord r;
     memset(&r, 0, sizeof(r));
     r.recordType = SENSOR_SAMPLE_TYPE;
@@ -3667,6 +3808,11 @@ void sendSensorSamples(bool force = false) {
     r.sensorAddress = d.address;
     r.valueCount = min((int)modbusValueCount(d), SENSOR_SAMPLE_VALUES);
     for (uint8_t k = 0; k < SENSOR_SAMPLE_VALUES; k++) r.values[k] = k < r.valueCount ? d.values[k] : NAN;
+    if (isRain) {  // IRRAIN_VALUES: rain, today, recent, wet
+      r.values[0] = rain.total / 10.0f;
+      r.values[1] = rain.today / 10.0f;
+      r.values[3] = rainingNow() ? 1 : 0;
+    }
     r.latitude = langleyData.latitude;
     r.longitude = langleyData.longitude;
     r.altitude = langleyData.altitude;
@@ -3678,6 +3824,17 @@ void sendSensorSamples(bool force = false) {
     if (debug) Serial.printf("Sensor sample #%u %s#%u (%s) sent: %s\n", r.sampleId, drv.id, d.address,
                              modbusSensorRoleName(d.role), res == LORA_OK ? "ok" : "failed");
   }
+}
+
+// Every second from loop(): a rain sample when rain starts, every RAIN_SEND_MS while it lasts, and when it is over
+void sendRainSample() {
+  static bool was = false;
+  static uint32_t sentMs = 0;
+  bool now = rainingNow();
+  if (now == was && !(now && millis() - sentMs >= RAIN_SEND_MS)) return;
+  was = now;
+  sentMs = millis();
+  sendSensorSamples(true, true);
 }
 
 // Sends the VitalSignsRecord VITAL_SIGNS_GAP_MS after the data packet (Annabelle has one LoRa
@@ -3868,10 +4025,12 @@ void setup() {
   // ---- Pump rule and flow meter ----
   pumpRuleLoad();
   flowTotalLoad();
+  rainLoad();
   batteryAlarmLoad();
   chargeVoltsLoad();
   oledScreenSecondsLoad();
   wifiAtNightLoad();
+  mainCardsLoad();  // pumpFitted / flowFitted
   if (debug) Serial.println("Pump rule: " + pumpRuleToJson(pumpRule));
   // Only one function so far (0000x); an unassigned position still runs it, so the no-flow protection keeps its meter
   flowPinLoad();
@@ -3950,6 +4109,7 @@ void goToSleep() {
   // down before the final LoRa send so it can't load the rail during TX (same as Daffodil)
   if (wifiRunning) stopWifi();
   flowTotalSave();  // deep sleep loses RAM: keep the litres counted since the last 10-minute save
+  if (rainChanged) rainSave();
   readSensorData();
 
   bool isComma = (langleyData.operatingStatus == OPERATING_STATUS_COMMA);
@@ -4080,6 +4240,7 @@ void loop() {
   if (rs485Enabled()) rs485Bus.poll();  // RS485 sensors, non-blocking (off when the flow meter has GPIO32)
   if (flowPinRestartPending) {
     flowTotalSave();
+    if (rainChanged) rainSave();
     Serial.printf("Flow meter moved to GPIO%u: restarting\n", flowPin == RS485_TX_PIN ? SENSOR_J6P1_PIN : RS485_TX_PIN);
     delay(1500);  // the web page gets its answer first
     ESP.restart();
@@ -4122,6 +4283,7 @@ void loop() {
     readGloriaShield();  // SW1 for the no-flow check, every second
     pumpApplyWebChanges();
     pumpControl();
+    rainUpdate();
 
     displayTimer.tick();
     sendTimer.tick();
@@ -4210,6 +4372,7 @@ void loop() {
         }
         sendSensorSamples();
       }
+      sendRainSample();
     }
   }
 
@@ -4327,6 +4490,13 @@ void loop() {
     } else if (command.startsWith("ResetFlowTotal")) {
       flowTotalReset();
       Serial.println(F("Ok-ResetFlowTotal"));
+    } else if (command.startsWith("ResetRain")) {
+      rainResetPending = true;  // the next tick applies it
+      Serial.println(F("Ok-ResetRain"));
+    } else if (command.startsWith("GetRain")) {
+      Serial.printf("Rain today %.1f mm, yesterday %.1f mm, total %.1f mm, %s\n", rain.today / 10.0f, rain.yesterday / 10.0f,
+                    rain.total / 10.0f, rainingNow() ? "raining" : "not raining");
+      Serial.println(F("Ok-GetRain"));
     } else if (command.startsWith("SetFlowPin")) {
       // SetFlowPin#23|32: the flow meter's GPIO (32 turns the RS485 sensors off); restarts to apply it
       String e = flowPinSet(generalFunctions.getValue(command, '#', 1));

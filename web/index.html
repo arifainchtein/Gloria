@@ -56,6 +56,13 @@
                         <div class="input-group"><span class="input-group-text">Screen seconds</span><input class="form-control" type="number" min="1" max="60" step="1" id="screen-seconds" value="4"><button class="btn btn-success" id="save-screen-seconds-button" type="button">Save</button></div><small id="screen-seconds-status"></small>
                     </div>
                     <hr>
+                    <div id="fitted-config" style="margin-top:5px;margin-bottom:10px">
+                        <h5>What is connected</h5><p class="form-text">Turn off what this Gloria does not have: it goes from the page, the OLED and the lights. Without a pump the relay stays off. RS485 sensors are not affected.</p>
+                        <div class="form-check"><input class="form-check-input" type="checkbox" id="has-pump"><label class="form-check-label" for="has-pump">Pump</label></div>
+                        <div class="form-check"><input class="form-check-input" type="checkbox" id="has-flow"><label class="form-check-label" for="has-flow">Flow meter wired to Gloria itself</label></div>
+                        <small id="fitted-status"></small>
+                    </div>
+                    <hr>
                     <div id="coordinates" style="margin-top:5px;">
                         <h5>GPS</h5><p class="form-text">Decimal, or degrees minutes seconds as the iPhone Compass shows them. Spaces work instead of the symbols, e.g. 33 51 35 S.</p>
                         <h6 style="font-size: 14px;">Takes effect after the next restart.</h6>

@@ -739,6 +739,28 @@ function pumpStatusText(st) {
     return t;
 }
 
+// A Gloria without a pump or without a flow meter of its own (2027-01-01): switches in Settings (the cog)
+function showFitted(id, fitted) {
+    if (fitted) show(id);
+    else $('#' + id).removeClass('d-block').addClass('d-none');
+}
+
+function loadFitted() {
+    loadSensors(function() {
+        $('#has-pump').prop('checked', mainCfg('pump', true).show);
+        $('#has-flow').prop('checked', mainCfg('flow', true).show);
+    });
+}
+$(document).on('click', '#system-info-icon', function() { $('#fitted-status').text(''); loadFitted(); });
+$(document).on('change', '#has-pump, #has-flow', function() {
+    var pump = this.id === 'has-pump', on = $(this).is(':checked');
+    $.ajax({
+        type: 'POST', url: '/GloriaServlet', data: {formName: 'SetMainCard', key: pump ? 'pump' : 'flow', show: on ? 1 : 0},
+        success: function() { $('#fitted-status').css('color', '').text('Saved: ' + (pump ? 'pump ' : 'flow meter ') + (on ? 'shown' : 'hidden')); loadFitted(); },
+        error: function(x) { $('#fitted-status').css('color', '#c62828').text(x.responseText || 'Failed'); loadFitted(); }
+    });
+});
+
 function showPumpCard() {
     if (!pumpData) return;
     var st = pumpData.status;
@@ -749,7 +771,8 @@ function showPumpCard() {
     if (st.sunLow && !st.fault) detail += ' (sun ' + st.sunPct + ' %)';
     if (st.sw1 === 'open') detail += ' · main switch OFF';
     $('#gloria-pump-detail').text(detail);
-    show('gloria-pump');
+    showFitted('gloria-pump', mainCfg('pump', true).show);
+    $('#pump-info-icon').toggle(mainCfg('pump', true).show);
     showLeds(st);
     $('#gloria-flow-value').text(fixed(st.flow, 1));
     $('#gloria-flow-detail').html('&nbsp;');
@@ -758,7 +781,8 @@ function showPumpCard() {
     $('#gloria-volume-title').text((fc.name || 'Flow') + ' Volume');
     $('#gloria-volume-value').text(flowTotalText(st.total));
     $('#gloria-volume-detail').text(flowSinceText(st.totalSince));
-    if (fc.show) { show('gloria-flow'); show('gloria-volume'); }
+    showFitted('gloria-flow', fc.show);
+    showFitted('gloria-volume', fc.show);
     showRuleCards();
     if (currentData) showBattery();  // the battery temperature arrives with the pump data
 }
@@ -819,6 +843,7 @@ var LED_INFO = [
 function showLeds(st) {
     if (!st.leds) return;  // firmware older than the LED row
     var stale = st.stale;
+    var noPump = !mainCfg('pump', true).show, noFlow = !mainCfg('flow', true).show;  // not on this Gloria: lights left out
     function cell(i) {
         var name = LED_COLOURS[String(st.leds[i]).toLowerCase()] || 'off';
         var shown = LED_SHOWN[name];
@@ -831,7 +856,7 @@ function showLeds(st) {
             '<div style="font-size:10px;font-weight:bold;line-height:1.2;">' + LED_INFO[i][0] + '</div>' +
             '<div style="font-size:9px;color:#888;line-height:1.2;">' + text + '</div></div>';
     }
-    function group(from, to) { var h = ''; for (var i = from; i < to; i++) h += cell(i); return '<div style="display:flex;">' + h + '</div>'; }
+    function group(from, to) { var h = ''; for (var i = from; i < to; i++) if (!(i === 4 && noFlow) && !(i >= 6 && noPump)) h += cell(i); return '<div style="display:flex;">' + h + '</div>'; }
     var note = st.ledsDark === 'low battery' ? 'LEDs are off on the board (low battery)'
         : st.ledsDark === 'night' ? 'LEDs are dark on the board at night; this is what they stand for'
         : stale ? 'Pump LED yellow: a device the pump rule uses is not heard, pump off' : '';
@@ -1198,6 +1223,10 @@ function rs485MainCards(visible) {
                     if (ct.show) h += mainCard(ct.name || 'Water Temperature', fixed(convValue(s, 'temp' + t), 1), '&deg;C', 'S' + t, down, visible);
                 }
             });
+        } else if (s.driver === 'irrain') {
+            var cr = mainCfg(String(s.addr), true), r = sensorsData.rain || {};
+            if (cr.show) h += mainCard(cr.name || 'Rain Today', fixed(r.today, 1), 'mm',
+                (r.raining ? '<b>raining now</b>' : rainLast(r)) + ' &middot; yesterday ' + fixed(r.yesterday, 1) + ' mm', down, visible);
         } else if (s.driver === 'dypa02') {
             var cu = mainCfg(String(s.addr), true);
             if (!cu.show) return;
@@ -1210,6 +1239,26 @@ function rs485MainCards(visible) {
     });
     return h;
 }
+
+// RS485 rain sensor (2027-01-01): Gloria's own totals, sensorsData.rain = {total, today, yesterday, raining, lastAgo (s)}
+function rainLast(r) {
+    var s = r.lastAgo;
+    if (s === undefined) return 'no rain yet';
+    return 'last rain ' + (s < 5400 ? Math.max(1, Math.round(s / 60)) + ' min' : s < 172800 ? Math.round(s / 3600) + ' h' : Math.round(s / 86400) + ' days') + ' ago';
+}
+
+function rainSettings(s) {
+    var r = sensorsData.rain || {}, key = String(s.addr);
+    function row(label, v) { return '<tr><td>' + label + '</td><td style="text-align:right;">' + fixed(v, 1) + '</td><td>mm</td></tr>'; }
+    return '<table class="table table-sm" style="margin:4px 0 0 0;font-size:14px;">' + row('Today', r.today) + row('Yesterday', r.yesterday) + row('Total', r.total) + '</table>'
+        + '<div style="font-size:13px;">' + (r.raining ? '<b>Raining now</b>' : rainLast(r).replace(/^./, function(c) { return c.toUpperCase(); }))
+        + ' <button class="btn btn-link btn-sm rain-reset" type="button" style="float:right;padding:0;font-size:13px;">Reset rain</button></div>'
+        + mainSettings(key, mainCfg(key, true), 'Rain Today');
+}
+
+$(document).on('click', '.rain-reset', function() {
+    if (confirm('Set today, yesterday and the total back to 0?')) sensorsPost({formName: 'ResetRain'}, 'Rain reset to 0');
+});
 
 function showSensorsIcon() {
     showSoilCards();
@@ -1267,6 +1316,8 @@ function showSensorsCard() {
             + '<button class="btn btn-link btn-sm sensors-addr-cancel" type="button">Cancel</button></div></div>';
         if (s.conv) {
             h += converterBlock(s, d.calMsg);
+        } else if (s.driver === 'irrain') {
+            h += rainSettings(s);
         } else if (s.values) {
             h += '<table class="table table-sm" style="margin:4px 0 0 0;font-size:14px;">';
             s.values.forEach(function(v) {
