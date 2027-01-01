@@ -94,7 +94,7 @@
 // ============================================================
 // Firmware version, shown on the OLED splash at boot and printed on serial. Matches the factory's release number
 // (Release v<N> commits, GitHub release <N>): bump it before each export. v5 was the last release before this was added.
-#define FIRMWARE_VERSION 29
+#define FIRMWARE_VERSION 30
 
 #define LED_DATA_PIN 16        // WS2812B chain data through R9 330
 #define PUMP_RELAY_PIN 17      // Q3 gate; HIGH = relay on = pump allowed to run (NC opens). Only closes if SW1 is closed
@@ -1595,6 +1595,20 @@ RainRecord rain;
 bool rainChanged = false;
 uint32_t rainLastMs = 0;  // millis() of the last 0.1 mm since boot, 0 = none
 
+// The last hour in RAIN_BUCKET_MS steps, for the rain in the last 10 and 60 minutes and the rate (not kept over a restart)
+#define RAIN_BUCKET_MS 30000UL
+#define RAIN_BUCKETS 120
+uint16_t rainBucket[RAIN_BUCKETS] = { 0 };
+uint8_t rainBucketNow = 0;
+
+uint32_t rainLastMinutes(uint8_t minutes) {  // in 0.1 mm
+  uint32_t sum = 0;
+  for (uint8_t k = 0; k < minutes * 2; k++) sum += rainBucket[(rainBucketNow + RAIN_BUCKETS - k) % RAIN_BUCKETS];
+  return sum;
+}
+// mm/h: the last 10 minutes x 6, so one 0.1 mm step is 0.6 mm/h
+float rainRate() { return rainLastMinutes(10) * 0.6f; }
+
 bool rainingNow() { return rainLastMs != 0 && millis() - rainLastMs < RAIN_OVER_MS; }
 
 void rainLoad() {
@@ -1622,11 +1636,17 @@ int32_t rainDayNumber() {
 
 // Every second from loop()
 void rainUpdate() {
-  static uint32_t savedMs = 0;
+  static uint32_t savedMs = 0, bucketMs = 0, readMs = 0;
+  while (millis() - bucketMs >= RAIN_BUCKET_MS) {
+    bucketMs += RAIN_BUCKET_MS;
+    rainBucketNow = (rainBucketNow + 1) % RAIN_BUCKETS;
+    rainBucket[rainBucketNow] = 0;
+  }
   if (rainResetPending) {
     rainResetPending = false;
     rain.total = rain.today = rain.yesterday = rain.lastRain = 0;  // sensorCount stays: count from here
     rainLastMs = 0;
+    memset(rainBucket, 0, sizeof(rainBucket));
     rainSave();
   }
   int32_t day = rainDayNumber();
@@ -1654,8 +1674,11 @@ void rainUpdate() {
         rain.today += add;
         rain.lastRain = (uint32_t)langleyData.secondsTime;
         rainLastMs = millis() ? millis() : 1;
+        // Rain from while Gloria or the sensor was not being read counts in the totals, but not as falling now
+        if (readMs != 0 && millis() - readMs < 120000UL) rainBucket[rainBucketNow] += add;
       }
     }
+    readMs = millis() ? millis() : 1;
   }
   if (rainChanged && (savedMs == 0 || millis() - savedMs >= RAIN_SAVE_MS)) {
     rainSave();
@@ -1667,6 +1690,9 @@ void rainToJson(JsonObject o) {  // mm; lastAgo = seconds since the last 0.1 mm,
   o["total"] = rain.total / 10.0f;
   o["today"] = rain.today / 10.0f;
   o["yesterday"] = rain.yesterday / 10.0f;
+  o["rate"] = rainRate();
+  o["last10"] = rainLastMinutes(10) / 10.0f;
+  o["last60"] = rainLastMinutes(60) / 10.0f;
   o["raining"] = rainingNow();
   long ago = (long)langleyData.secondsTime - (long)rain.lastRain;
   if (rain.lastRain && ago >= 0) o["lastAgo"] = ago;
@@ -3217,6 +3243,11 @@ static void oledScreenRs485() {
       snprintf(line, sizeof(line), "Rain #%u %s", d.address, rainingNow() ? "RAINING" : "dry");
       display.println(line);
       if (++lines < 6) {
+        snprintf(line, sizeof(line), " 10min %4.1f %5.1fmm/h", rainLastMinutes(10) / 10.0f, rainRate());
+        display.println(line);
+        lines++;
+      }
+      if (lines < 6) {
         snprintf(line, sizeof(line), " today %8.1f mm", rain.today / 10.0f);
         display.println(line);
         lines++;
@@ -3808,10 +3839,13 @@ void sendSensorSamples(bool force = false, bool rainOnly = false) {
     r.sensorAddress = d.address;
     r.valueCount = min((int)modbusValueCount(d), SENSOR_SAMPLE_VALUES);
     for (uint8_t k = 0; k < SENSOR_SAMPLE_VALUES; k++) r.values[k] = k < r.valueCount ? d.values[k] : NAN;
-    if (isRain) {  // IRRAIN_VALUES: rain, today, recent, wet
+    if (isRain) {  // IRRAIN_VALUES: rain, today, rate, rain10, rain60, wet
       r.values[0] = rain.total / 10.0f;
       r.values[1] = rain.today / 10.0f;
-      r.values[3] = rainingNow() ? 1 : 0;
+      r.values[2] = rainRate();
+      r.values[3] = rainLastMinutes(10) / 10.0f;
+      r.values[4] = rainLastMinutes(60) / 10.0f;
+      r.values[5] = rainingNow() ? 1 : 0;
     }
     r.latitude = langleyData.latitude;
     r.longitude = langleyData.longitude;
@@ -4494,6 +4528,8 @@ void loop() {
       rainResetPending = true;  // the next tick applies it
       Serial.println(F("Ok-ResetRain"));
     } else if (command.startsWith("GetRain")) {
+      Serial.printf("Rain rate %.1f mm/h, last 10 min %.1f mm, last hour %.1f mm\n", rainRate(), rainLastMinutes(10) / 10.0f,
+                    rainLastMinutes(60) / 10.0f);
       Serial.printf("Rain today %.1f mm, yesterday %.1f mm, total %.1f mm, %s\n", rain.today / 10.0f, rain.yesterday / 10.0f,
                     rain.total / 10.0f, rainingNow() ? "raining" : "not raining");
       Serial.println(F("Ok-GetRain"));

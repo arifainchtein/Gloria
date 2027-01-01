@@ -1226,7 +1226,8 @@ function rs485MainCards(visible) {
         } else if (s.driver === 'irrain') {
             var cr = mainCfg(String(s.addr), true), r = sensorsData.rain || {};
             if (cr.show) h += mainCard(cr.name || 'Rain Today', fixed(r.today, 1), 'mm',
-                (r.raining ? '<b>raining now</b>' : rainLast(r)) + ' &middot; yesterday ' + fixed(r.yesterday, 1) + ' mm', down, visible);
+                (r.raining ? '<b>raining now</b>' : rainLast(r)) + ' &middot; <b>' + fixed(r.rate, 1) + ' mm/h</b><br>last 10 min ' + fixed(r.last10, 1)
+                + ' mm &middot; last hour ' + fixed(r.last60, 1) + ' mm<br>yesterday ' + fixed(r.yesterday, 1) + ' mm', down, visible);
         } else if (s.driver === 'dypa02') {
             var cu = mainCfg(String(s.addr), true);
             if (!cu.show) return;
@@ -1240,7 +1241,7 @@ function rs485MainCards(visible) {
     return h;
 }
 
-// RS485 rain sensor (2027-01-01): Gloria's own totals, sensorsData.rain = {total, today, yesterday, raining, lastAgo (s)}
+// RS485 rain sensor (2027-01-01): Gloria's own totals, sensorsData.rain = {total, today, yesterday, rate (mm/h), last10, last60, raining, lastAgo (s)}
 function rainLast(r) {
     var s = r.lastAgo;
     if (s === undefined) return 'no rain yet';
@@ -1249,8 +1250,8 @@ function rainLast(r) {
 
 function rainSettings(s) {
     var r = sensorsData.rain || {}, key = String(s.addr);
-    function row(label, v) { return '<tr><td>' + label + '</td><td style="text-align:right;">' + fixed(v, 1) + '</td><td>mm</td></tr>'; }
-    return '<table class="table table-sm" style="margin:4px 0 0 0;font-size:14px;">' + row('Today', r.today) + row('Yesterday', r.yesterday) + row('Total', r.total) + '</table>'
+    function row(label, v, units) { return '<tr><td>' + label + '</td><td style="text-align:right;">' + fixed(v, 1) + '</td><td>' + (units || 'mm') + '</td></tr>'; }
+    return '<table class="table table-sm" style="margin:4px 0 0 0;font-size:14px;">' + row('Rate', r.rate, 'mm/h') + row('Last 10 minutes', r.last10) + row('Last hour', r.last60) + row('Today', r.today) + row('Yesterday', r.yesterday) + row('Total', r.total) + '</table>'
         + '<div style="font-size:13px;">' + (r.raining ? '<b>Raining now</b>' : rainLast(r).replace(/^./, function(c) { return c.toUpperCase(); }))
         + ' <button class="btn btn-link btn-sm rain-reset" type="button" style="float:right;padding:0;font-size:13px;">Reset rain</button></div>'
         + mainSettings(key, mainCfg(key, true), 'Rain Today');
