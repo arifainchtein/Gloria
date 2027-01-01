@@ -127,6 +127,8 @@ Gloria finds RS485 sensors by itself (`ModbusSensorBus` in DigitalStablesEsp32Li
 
 Serial commands: `GetSensors`, `ScanSensors` (or `ScanSensors#full`), `ForgetSensor#<n>`, `SensorAutoAddress#on` / `#off`, `SensorRole#<n>#<other|rain|soilref|soiltest>`, `SensorAddress#<n>#<new>[#<register>#<function>]` (for example `SensorAddress#0#11#0x07D0#6`).
 
+**Tank level from a pressure sensor (2026-12-29).** On the S card, a converter's pressure terminal takes the water depth when full and the sensor's height above the tank bottom (both cm). The page then shows cm and % full instead of kPa, on the S card and the main screen. A sensor output below 0.25 V or above about 4.7 V shows "check the pressure sensor" instead of a level. Kept in `mainCards` as `tank` and `offset` (mm); it is worked out in the page, so the OLED still shows kPa.
+
 To add a sensor model, add its value list, decode function and one line to `MODBUS_SENSOR_DRIVERS` in `ModbusSensorDrivers.cpp`. Never rename an existing driver id, because found sensors are remembered by it.
 
 ## WiFi at night

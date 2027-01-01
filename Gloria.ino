@@ -94,7 +94,7 @@
 // ============================================================
 // Firmware version, shown on the OLED splash at boot and printed on serial. Matches the factory's release number
 // (Release v<N> commits, GitHub release <N>): bump it before each export. v5 was the last release before this was added.
-#define FIRMWARE_VERSION 26
+#define FIRMWARE_VERSION 27
 
 #define LED_DATA_PIN 16        // WS2812B chain data through R9 330
 #define PUMP_RELAY_PIN 17      // Q3 gate; HIGH = relay on = pump allowed to run (NC opens). Only closes if SW1 is closed
@@ -285,6 +285,9 @@ String wifiAtNightSet(const String &value);
 // in Preferences "gloria"/"mainCards", keyed "<address>.<terminal>" for a converter terminal, "<address>" for a
 // sensor and "flow" for Gloria's own flow meter on GPIO23 (2026-12-09): {"20.1":{"show":true,"name":"Bore flow"},"11":{"show":true,"name":"Trough","empty":1500,"full":300}}
 // (empty / full: the ultrasonic's distance in mm to the bottom of an empty trough and to the water when full).
+// A pressure terminal in a tank (2026-12-29) also has tank = the water depth in mm when full, and offset = the height
+// in mm of the pressure sensor above the tank bottom (may be negative, to trim the reading). With tank set the page
+// shows the water level (cm, %) instead of kPa.
 // A key not there yet gets the page's default. Read and written only on the web server task.
 #define MAIN_CARDS_MAX 24
 #define MAIN_CARDS_MAX_JSON 2000
@@ -292,7 +295,8 @@ String mainCardsJson;
 bool mainCardsLoaded = false;
 
 void mainCardsLoad();  // below, after oledScreenSecondsSet()
-String mainCardSet(const String &key, const String *show, const String *name, const String *empty, const String *full);
+String mainCardSet(const String &key, const String *show, const String *name, const String *empty, const String *full,
+                   const String *tank, const String *offset);
 // Gloria's own flow meter (GPIO23), the cog on the Flow card (2026-12-09) - below, after updateFlow()
 String flowWebSetQ(const String &q);
 String flowPinSet(const String &value);  // 23 or 32, below with the flow meter
@@ -370,16 +374,16 @@ public:
                                                          q.length() ? q.toFloat() : NAN, full.length() ? full.toFloat() : NAN);
         err = e ? e : "";
       } else if (formName == "SetMainCard") {
-        // key ("<address>" or "<address>.<terminal>"), and any of show (0 / 1), name, empty, full (mm)
-        String v[4];
-        const String *given[4];
-        const char *names[4] = {"show", "name", "empty", "full"};
-        for (uint8_t k = 0; k < 4; k++) {
+        // key ("<address>" or "<address>.<terminal>"), and any of show (0 / 1), name, empty, full, tank, offset (mm)
+        String v[6];
+        const String *given[6];
+        const char *names[6] = {"show", "name", "empty", "full", "tank", "offset"};
+        for (uint8_t k = 0; k < 6; k++) {
           const AsyncWebParameter *wp = request->getParam(names[k], true);
           if (wp) v[k] = wp->value();
           given[k] = wp ? &v[k] : nullptr;
         }
-        err = mainCardSet(param(request, "key"), given[0], given[1], given[2], given[3]);
+        err = mainCardSet(param(request, "key"), given[0], given[1], given[2], given[3], given[4], given[5]);
       } else if (formName == "SetFlowPin") {  // 23 or 32; Gloria restarts to apply it
         err = flowPinSet(param(request, "pin"));
       } else if (formName == "SetFlowQ") {
@@ -2934,8 +2938,9 @@ void mainCardsLoad() {
   mainCardsLoaded = true;
 }
 
-// Only the fields given change; an empty name / empty / full removes that field.
-String mainCardSet(const String &key, const String *show, const String *name, const String *empty, const String *full) {
+// Only the fields given change; an empty name / empty / full / tank / offset removes that field.
+String mainCardSet(const String &key, const String *show, const String *name, const String *empty, const String *full,
+                   const String *tank, const String *offset) {
   if (key != "flow") {  // "flow" = Gloria's own flow meter
     int dot = key.indexOf('.');
     long addr = (dot < 0 ? key : key.substring(0, dot)).toInt();
@@ -2968,6 +2973,20 @@ String mainCardSet(const String &key, const String *show, const String *name, co
   }
   if (o["empty"].is<long>() && o["full"].is<long>() && o["full"].as<long>() >= o["empty"].as<long>())
     return "Full must be a shorter distance than empty (the water is closer to the sensor when full)";
+  if (tank) {
+    long v = tank->toInt();
+    if (!tank->length()) o.remove("tank");
+    else if (v < 100 || v > 100000) return "Water depth when full is 10 to 10000 cm";
+    else o["tank"] = v;
+  }
+  if (offset) {
+    long v = offset->toInt();
+    if (!offset->length()) o.remove("offset");
+    else if (v < -1000 || v > 10000) return "Sensor height is -100 to 1000 cm";
+    else o["offset"] = v;
+  }
+  if (o["tank"].is<long>() && o["offset"].is<long>() && o["offset"].as<long>() >= o["tank"].as<long>())
+    return "The sensor must be lower than the water when full";
   String out;
   serializeJson(d, out);
   if (out.length() > MAIN_CARDS_MAX_JSON) return "Too many main-screen settings";

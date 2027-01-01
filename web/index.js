@@ -1148,7 +1148,17 @@ function showSoilCards() {
 // pressure inputs do not (an analog input with nothing connected reads full scale).
 function mainCfg(key, defShow) {
     var c = (sensorsData && sensorsData.main && sensorsData.main[key]) || {};
-    return {show: c.show === undefined ? defShow : !!c.show, name: c.name || '', empty: c.empty, full: c.full};
+    return {show: c.show === undefined ? defShow : !!c.show, name: c.name || '', empty: c.empty, full: c.full, tank: c.tank, offset: c.offset || 0};
+}
+
+// Tank level from a pressure terminal (2026-12-29): {cm, pct, dry, fault}, null until the tank's depth is set.
+// 1 kPa = 10.197 cm of water above the sensor; offset (mm) = the sensor's height above the tank bottom.
+// A 0.5-4.5 V sensor (ratio 1000-9000) well outside that range is unplugged or broken: no level, not a full tank.
+function tankLevel(m, kpa, cfg) {
+    if (!cfg.tank) return null;
+    if (kpa === null || m.ratio < 500 || m.ratio > 9500) return {fault: true};
+    var head = kpa * 10.197, cm = Math.max(0, Math.max(0, head) + cfg.offset / 10);
+    return {cm: cm, pct: Math.max(0, Math.min(100, cm / (cfg.tank / 10) * 100)), dry: head < 1};
 }
 
 function mainCard(title, big, unit, detail, down, visible) {
@@ -1178,8 +1188,10 @@ function rs485MainCards(visible) {
                     if (cf.show) h += mainCard(cf.name || 'Flow S' + t, fixed(convValue(s, 'flow' + t), 1), 'L/min',
                         fixed(convValue(s, 'vol' + t), 0) + ' L since start-up', down, visible);
                 } else if (m.type === 'analog') {
-                    var cp = mainCfg(key, false), p = convValue(s, 'kpa' + t);
-                    if (cp.show) h += mainCard(cp.name || 'Pressure S' + t, fixed(p, 1), 'kPa',
+                    var cp = mainCfg(key, false), p = convValue(s, 'kpa' + t), tl = tankLevel(m, p, cp);
+                    if (cp.show && tl) h += mainCard(cp.name || 'Tank Level', tl.fault ? '-' : fixed(tl.cm, 0), 'cm of water',
+                        tl.fault ? 'check the pressure sensor and its wires' : fixed(tl.pct, 0) + '% full' + (tl.dry ? ' &middot; at or below the sensor' : ''), down, visible);
+                    else if (cp.show) h += mainCard(cp.name || 'Pressure S' + t, fixed(p, 1), 'kPa',
                         p === null ? '' : fixed(p / 6.895, 2) + ' psi &middot; ' + fixed(p / 9.807, 2) + ' m of water', down, visible);
                 } else if (m.type === 'DS18B20') {
                     var ct = mainCfg(key, true);
@@ -1359,7 +1371,7 @@ function converterBlock(s, calMsg) {
             h += '<option value=""' + (rp ? '' : ' selected') + '>Other</option></select>'
                 + ' <input class="conv-kpa" type="number" step="0.01" min="0.01"' + attrs + ' value="' + Number(m.fullKPa).toFixed(2) + '" style="width:80px;"> kPa at 4.5 V'
                 + ' <button class="btn btn-outline-primary btn-sm conv-kpa-save"' + attrs + ' type="button">Save</button></div>'
-                + '<div style="font-size:12px;color:#6c757d;">For 0.5-4.5 V pressure sensors on 5 V. Nothing connected reads as full scale.</div></div>';
+                + '<div style="font-size:12px;color:#6c757d;">For 0.5-4.5 V pressure sensors on 5 V. Nothing connected reads as full scale.</div>' + tankSettings(a + '.' + t, m, p) + '</div>';
         } else if (m.type === 'DS18B20') {
             var tc = convValue(s, 'temp' + t);
             h += '<div style="' + box + '"><b>S' + t + ' Temperature probe</b> <span style="float:right;"><b>' + fixed(tc, 1) + '</b> &deg;C</span>'
@@ -1369,7 +1381,7 @@ function converterBlock(s, calMsg) {
         }
         if (m.type === 'flow' || m.type === 'analog' || m.type === 'DS18B20')
             h = h.replace(/<\/div>$/, mainSettings(a + '.' + t, mainCfg(a + '.' + t, m.type !== 'analog'),
-                m.type === 'flow' ? 'Flow S' + t : m.type === 'analog' ? 'Pressure S' + t : 'Water Temperature') + '</div>');
+                m.type === 'flow' ? 'Flow S' + t : m.type === 'analog' ? (mainCfg(a + '.' + t, false).tank ? 'Tank Level' : 'Pressure S' + t) : 'Water Temperature') + '</div>');
     });
     h += '<div style="font-size:12px;color:#6c757d;margin-top:6px;">What each terminal is comes from the board\'s switches 1-4 and jumpers: '
         + 'ON + jumper on = flow meter or temperature probe, OFF + jumper off = pressure sensor.</div>';
@@ -1381,6 +1393,18 @@ function mainSettings(key, cfg, defName) {
     return '<div style="margin-top:4px;font-size:13px;"><label style="margin-right:8px;"><input class="main-show" type="checkbox"' + k + (cfg.show ? ' checked' : '')
         + '> Show on main screen</label> as <input class="main-name" type="text" maxlength="24"' + k + ' value="' + escapeHtml(cfg.name)
         + '" placeholder="' + escapeHtml(defName) + '" style="width:130px;"> <button class="btn btn-outline-primary btn-sm main-name-save"' + k + ' type="button">Save</button></div>';
+}
+
+function tankSettings(key, m, kpa) {  // a pressure sensor at the bottom of a tank; shown in cm, kept in mm
+    var cfg = mainCfg(key, false), k = ' data-key="' + key + '"', lv = tankLevel(m, kpa, cfg);
+    return '<div style="margin-top:6px;font-size:13px;">'
+        + (!lv ? '' : lv.fault ? '<b style="color:#c62828;">No water level: check the pressure sensor and its wires</b><br>'
+            : '<b>Water level ' + fixed(lv.cm, 0) + ' cm (' + fixed(lv.pct, 0) + '% full)</b><br>')
+        + 'In a tank, to see the water level:<br>'
+        + 'water depth when full <input class="main-tank" type="number" min="10" max="10000" step="0.1"' + k + ' value="' + (cfg.tank ? cfg.tank / 10 : '') + '" style="width:80px;"> cm<br>'
+        + 'sensor height above the tank bottom <input class="main-offset" type="number" min="-100" max="1000" step="0.1"' + k + ' value="' + cfg.offset / 10 + '" style="width:80px;"> cm'
+        + ' <button class="btn btn-outline-primary btn-sm main-tank-save"' + k + ' type="button">Save</button>'
+        + '<div style="color:#6c757d;">If the level is a few cm off a dipstick reading, correct it with the sensor height. Leave the depth empty to show kPa.</div></div>';
 }
 
 function ultrasonicSettings(s) {
@@ -1400,7 +1424,7 @@ function ultrasonicSettings(s) {
 
 function mainField(cls, key) { return $('#sensors-list .' + cls + '[data-key="' + key + '"]'); }
 
-$(document).on('change input', '.main-name, .main-empty, .main-full', function() { $(this).addClass('conv-dirty'); });
+$(document).on('change input', '.main-name, .main-empty, .main-full, .main-tank, .main-offset', function() { $(this).addClass('conv-dirty'); });
 $(document).on('change', '.main-show', function() {
     convPost({formName: 'SetMainCard', key: $(this).data('key'), show: $(this).is(':checked') ? 1 : 0},
         $(this).is(':checked') ? 'Shown on the main screen' : 'Taken off the main screen');
@@ -1416,6 +1440,13 @@ $(document).on('click', '.main-empty-now, .main-full-now', function() {
 $(document).on('click', '.main-trough-save', function() {
     var key = String($(this).data('key'));
     convPost({formName: 'SetMainCard', key: key, empty: mainField('main-empty', key).val(), full: mainField('main-full', key).val()}, 'Trough saved');
+});
+
+$(document).on('click', '.main-tank-save', function() {
+    var key = String($(this).data('key')), tank = mainField('main-tank', key).val(), off = mainField('main-offset', key).val();
+    var data = {formName: 'SetMainCard', key: key, tank: tank === '' ? '' : Math.round(tank * 10), offset: off === '' ? '' : Math.round(off * 10)};
+    if (tank !== '' && !mainCfg(key, false).tank) data.show = 1;  // set up as a tank: put it on the main screen
+    convPost(data, 'Tank saved');
 });
 
 function convPost(data, okText) {
